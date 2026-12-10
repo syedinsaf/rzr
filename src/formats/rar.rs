@@ -1,0 +1,414 @@
+//! RAR (single, raw-split `.rar.001`, or native multi-volume `.partN.rar` / `.r00`)
+//! extraction via the external `unrar` CLI.
+//!
+//! * Native multi-volume sets (`.part1.rar`, `.r00`) are passed directly to `unrar`; we monitor
+//!   both `stdout` and `stderr`, deleting a finished volume only when `unrar` moves to the next
+//!   one **and** no `stderr` error (such as wrong password / CRC error) has occurred.
+//! * Raw byte-split sets (`.rar.001`, `.rar.002`, …) and single `.rar` files are streamed from
+//!   `VolumeReader` into `unrar x -si -op<out>`, giving O(1) mid-file hole punching and seamless
+//!   `.rar.001` reassembly.
+
+use crate::fmt_bytes;
+use crate::formats::names::Style;
+use crate::io::reader::VolumeReader;
+use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn is_unrar_error_line(line: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "Incorrect password",
+        "Checksum error",
+        "CRC failed",
+        "Corrupt",
+        "Unexpected end of archive",
+        "Cannot open",
+        "Write error",
+        "Read error",
+        "No files to extract",
+        "Total errors:",
+    ];
+    PATTERNS.iter().any(|p| line.contains(p))
+}
+
+fn spawn_stderr_watcher(
+    mut stderr: std::process::ChildStderr,
+    saw_error: Arc<AtomicBool>,
+    wrong_pw: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // Read raw chunks instead of waiting for '\n' because unrar often emits
+        // `\rIncorrect password for ...` without a trailing newline right away.
+        let mut buf = [0u8; 4096];
+        let mut tail = String::new();
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    eprint!("{chunk}");
+                    tail.push_str(&chunk);
+                    if tail.contains("Incorrect password") {
+                        wrong_pw.store(true, Ordering::Release);
+                        saw_error.store(true, Ordering::Release);
+                    } else if is_unrar_error_line(&tail) {
+                        saw_error.store(true, Ordering::Release);
+                    }
+                    if tail.len() > 512 {
+                        let keep = tail.len() - 256;
+                        let cut = tail.ceil_char_boundary(keep);
+                        tail.drain(..cut);
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn base_cmd(unrar: &Path, password: Option<&str>) -> Command {
+    let mut cmd = Command::new(unrar);
+    cmd.arg("x").arg("-o+");
+    match password {
+        Some(p) => cmd.arg(format!("-p{p}")),
+        None => cmd.arg("-p-"), // never block on an interactive password prompt
+    };
+    cmd
+}
+
+fn spawn_unrar(cmd: &mut Command, unrar: &Path) -> Result<Child> {
+    cmd.spawn().with_context(|| {
+        format!(
+            "could not start '{}'\n(install unrar, or point to it with --unrar PATH)",
+            unrar.display()
+        )
+    })
+}
+
+pub struct RarOpts<'a> {
+    pub unrar: &'a Path,
+    pub style: Style,
+    pub main: &'a Path,
+    pub vols: &'a [PathBuf],
+    pub out: &'a Path,
+    pub chunk: usize,
+    pub allow_punch: bool,
+    pub total_size: u64,
+    pub password: Option<&'a str>,
+    pub verbose: bool,
+}
+
+pub fn run(opts: RarOpts<'_>) -> Result<()> {
+    if opts.style == Style::RarNum || opts.vols.len() == 1 {
+        return run_streamed(&opts);
+    }
+    run_multivol(&opts)
+}
+
+/// Stream single `.rar` or raw-split `.rar.001..` through `VolumeReader` into `unrar x -si`.
+fn run_streamed(opts: &RarOpts<'_>) -> Result<()> {
+    let mut op_arg = OsString::from("-op");
+    op_arg.push(opts.out.as_os_str());
+
+    let mut cmd = base_cmd(opts.unrar, opts.password);
+    cmd.arg("-si")
+        .arg(op_arg)
+        .arg("archive.rar")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = spawn_unrar(&mut cmd, opts.unrar)?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+
+    let saw_error = Arc::new(AtomicBool::new(false));
+    let wrong_pw = Arc::new(AtomicBool::new(false));
+    let err_handle = spawn_stderr_watcher(stderr, Arc::clone(&saw_error), Arc::clone(&wrong_pw));
+
+    let stop_feed = Arc::new(AtomicBool::new(false));
+    let stop_feed_thr = Arc::clone(&stop_feed);
+    let saw_err_feed = Arc::clone(&saw_error);
+    let vols_owned = opts.vols.to_vec();
+    let chunk = opts.chunk;
+    let allow_punch = opts.allow_punch;
+    let total_size = opts.total_size;
+    let has_pw = opts.password.is_some();
+
+    let feeder = thread::spawn(move || -> io::Result<VolumeReader> {
+        let mut rdr = VolumeReader::new(vols_owned, chunk, allow_punch, total_size, true);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut first_pw_check = has_pw;
+        loop {
+            if stop_feed_thr.load(Ordering::Acquire) || saw_err_feed.load(Ordering::Acquire) {
+                break;
+            }
+            // On the first read of a password-protected archive, feed <= 64 KiB first (never
+            // triggers chunk reclaim) and give unrar a brief moment to validate PBKDF2 on the
+            // first header before advancing into chunk 2.
+            let max_read = if first_pw_check {
+                buf.len().min(64 << 10)
+            } else {
+                buf.len()
+            };
+            let n = rdr.read(&mut buf[..max_read])?;
+            if n == 0 {
+                break;
+            }
+            if let Err(e) = stdin.write_all(&buf[..n]) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                return Err(e);
+            }
+            if first_pw_check {
+                first_pw_check = false;
+                let _ = stdin.flush();
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+        drop(stdin);
+        Ok(rdr)
+    });
+
+    let mut lines = BufReader::new(stdout);
+    let mut all_ok = false;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if lines.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        if opts.verbose {
+            eprint!("{line}");
+        }
+        if line.contains("All OK") {
+            all_ok = true;
+        }
+        if wrong_pw.load(Ordering::Acquire) {
+            stop_feed.store(true, Ordering::Release);
+            let _ = child.kill();
+            break;
+        }
+    }
+
+    stop_feed.store(true, Ordering::Release);
+    let status = child.wait()?;
+    let _ = err_handle.join();
+    let mut rdr = feeder
+        .join()
+        .map_err(|_| anyhow::anyhow!("RAR feeder thread panicked"))??;
+
+    if !status.success() || saw_error.load(Ordering::Acquire) || !all_ok {
+        let reason = if wrong_pw.load(Ordering::Acquire) {
+            "incorrect password".to_string()
+        } else if !status.success() {
+            format!("unrar failed ({status})")
+        } else {
+            "unrar did not report 'All OK'".to_string()
+        };
+        if rdr.untouched() {
+            bail!(
+                "{reason}; extraction stopped before any part of the archive was freed (archive is still intact)"
+            );
+        }
+        bail!(
+            "{reason}; {} of the archive had already been freed, nothing further was deleted",
+            fmt_bytes(rdr.freed_total)
+        );
+    }
+
+    rdr.finish()?;
+    Ok(())
+}
+
+/// Native multi-volume RAR (`.part1.rar`, `.r00`), watching `stdout` and `stderr`.
+fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
+    let mut out_arg = opts.out.as_os_str().to_owned();
+    out_arg.push(std::path::MAIN_SEPARATOR_STR); // unrar needs trailing separator to treat as directory
+
+    let mut cmd = base_cmd(opts.unrar, opts.password);
+    cmd.arg(opts.main)
+        .arg(out_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = spawn_unrar(&mut cmd, opts.unrar)?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+
+    let saw_error = Arc::new(AtomicBool::new(false));
+    let wrong_pw = Arc::new(AtomicBool::new(false));
+    let err_handle = spawn_stderr_watcher(stderr, Arc::clone(&saw_error), Arc::clone(&wrong_pw));
+
+    let mut lines = BufReader::new(stdout);
+    let mut current: Option<PathBuf> = None;
+    let mut all_ok = false;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        // unrar redraws progress with \r / \b, so split on \n only and search inside the line
+        if lines.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        if opts.verbose {
+            eprint!("{line}");
+        }
+        if wrong_pw.load(Ordering::Acquire) {
+            let _ = child.kill();
+            break;
+        }
+        if let Some(i) = line.find("Extracting from") {
+            let announced = line[i + "Extracting from".len()..].trim();
+            match match_volume_name(opts.vols, announced) {
+                Some(v) if current.as_ref() != Some(v) => {
+                    // Grace period so previous volume handle closes and any stderr line flushes.
+                    thread::sleep(Duration::from_millis(500));
+                    if saw_error.load(Ordering::Acquire) {
+                        if wrong_pw.load(Ordering::Acquire) {
+                            let _ = child.kill();
+                        }
+                        break;
+                    }
+                    if let Some(prev) = current.replace(v.clone()) {
+                        eprintln!(
+                            "  [{}/{}] finished {}, deleting it",
+                            opts.vols
+                                .iter()
+                                .position(|v| *v == prev)
+                                .map_or(0, |i| i + 1),
+                            opts.vols.len(),
+                            prev.display()
+                        );
+                        fs_remove(&prev)?;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    eprintln!(
+                        "warning: unrar mentioned a volume that is not in the set: {announced}"
+                    )
+                }
+            }
+        }
+        if line.contains("All OK") {
+            all_ok = true;
+        }
+    }
+
+    let status = child.wait()?;
+    let _ = err_handle.join();
+
+    if wrong_pw.load(Ordering::Acquire) {
+        bail!("incorrect password; remaining volumes were NOT deleted");
+    }
+    if !status.success() || saw_error.load(Ordering::Acquire) {
+        bail!("unrar failed ({status}); the volume currently being read was NOT deleted");
+    }
+    if !all_ok {
+        bail!(
+            "unrar exited successfully but never reported 'All OK'; leaving the last volume in place"
+        );
+    }
+    if let Some(last) = current {
+        fs_remove(&last)?;
+    }
+    let left: Vec<_> = opts.vols.iter().filter(|v| v.exists()).collect();
+    if !left.is_empty() {
+        eprintln!(
+            "warning: these volumes were not announced by unrar and were left in place: {left:?}"
+        );
+    }
+    Ok(())
+}
+
+fn match_volume_name<'a>(vols: &'a [PathBuf], announced: &str) -> Option<&'a PathBuf> {
+    let fname = announced
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(announced);
+    vols.iter().find(|v| {
+        v.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(fname))
+    })
+}
+
+fn fs_remove(p: &Path) -> Result<()> {
+    let mut attempts = 0usize;
+    loop {
+        match std::fs::remove_file(p) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && attempts < 5 =>
+            {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e).with_context(|| format!("failed to delete {}", p.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_line_detection() {
+        assert!(is_unrar_error_line("Incorrect password for secret.bin"));
+        assert!(is_unrar_error_line("Checksum error in payload.bin"));
+        assert!(is_unrar_error_line("CRC failed in archive.rar"));
+        assert!(is_unrar_error_line("Unexpected end of archive"));
+        assert!(is_unrar_error_line("Total errors: 1"));
+        assert!(!is_unrar_error_line("Extracting from game.part01.rar"));
+        assert!(!is_unrar_error_line("All OK"));
+    }
+
+    #[test]
+    fn volume_matching_is_case_insensitive() {
+        let vols = vec![
+            PathBuf::from("game.part01.rar"),
+            PathBuf::from("game.part02.rar"),
+        ];
+        let hit = match_volume_name(&vols, r"D:\Games\GAME.PART02.RAR");
+        assert_eq!(hit, Some(&vols[1]));
+        assert_eq!(match_volume_name(&vols, "other.part01.rar"), None);
+    }
+
+    #[test]
+    fn base_cmd_sets_password_flag_safely() {
+        let cmd_no_pw = base_cmd(Path::new("unrar"), None);
+        let args_no_pw: Vec<_> = cmd_no_pw
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args_no_pw, vec!["x", "-o+", "-p-"]);
+
+        let cmd_pw = base_cmd(Path::new("unrar"), Some("s3cr3t"));
+        let args_pw: Vec<_> = cmd_pw
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args_pw, vec!["x", "-o+", "-ps3cr3t"]);
+    }
+
+    #[test]
+    fn fs_remove_deletes_file_and_errors_on_missing() {
+        let tmp = std::env::temp_dir().join(format!("rzr_rar_rm_{}.tmp", std::process::id()));
+        std::fs::write(&tmp, b"abc").unwrap();
+        fs_remove(&tmp).unwrap();
+        assert!(!tmp.exists());
+        assert!(fs_remove(&tmp).is_err());
+    }
+}

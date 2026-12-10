@@ -1,0 +1,1367 @@
+//! `VolumeReader`: reads one or more archive files back-to-back in big chunks and
+//! gives the space of everything it has already handed out back to the filesystem.
+//!
+//! Reclaiming works in two ways:
+//!  * **Punch** (O(1), zero data movement):
+//!    - Linux: `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` + `posix_fadvise(DONTNEED)`
+//!    - Windows (NTFS/ReFS): `FSCTL_SET_SPARSE` + `FSCTL_SET_ZERO_DATA`
+//!    - macOS (APFS): `fcntl(F_PUNCHHOLE)`
+//!  * **Shift** (portable fallback for FAT32/exFAT/--no-punch): copy the unread tail to
+//!    the front of the file and truncate.
+//!
+//! Whole volumes are deleted as soon as they are exhausted.
+
+use crate::fmt_bytes;
+use crate::io::simd::stream_budget;
+use crossbeam_channel::{Receiver, Sender, bounded, select};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Punch,
+    Shift,
+}
+
+enum IoCmd {
+    Punch {
+        buf: Vec<u8>,
+        vol_idx: usize,
+        off_start: u64,
+        off_end: u64,
+    },
+    ReturnBuf(Vec<u8>),
+    DeleteVol {
+        vol_idx: usize,
+    },
+    Fence(Sender<io::Result<()>>),
+    Shutdown,
+}
+
+enum ReadyMsg {
+    Data {
+        buf: Vec<u8>,
+        len: usize,
+        vol_idx: usize,
+        off_start: u64,
+        off_end: u64,
+    },
+    VolEof {
+        vol_idx: usize,
+    },
+    EofAll,
+    Err(io::Error),
+}
+
+struct OpenVol {
+    path: PathBuf,
+    file: File,
+    sparse_marked: bool,
+    freed_to: u64,
+}
+
+struct AsyncIo {
+    cmd_tx: Option<Sender<IoCmd>>,
+    ready_rx: Receiver<ReadyMsg>,
+    actual_freed: Arc<AtomicU64>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AsyncIo {
+    fn spawn(
+        vols: Vec<PathBuf>,
+        chunk: usize,
+        start_vol: usize,
+        start_off: u64,
+        slots: usize,
+        initial_freed: u64,
+    ) -> Self {
+        let (pool_tx, pool_rx) = bounded::<Vec<u8>>(slots + 2);
+        for _ in 0..slots {
+            let _ = pool_tx.send(vec![0u8; chunk]);
+        }
+        let (ready_tx, ready_rx) = bounded::<ReadyMsg>(slots + 2);
+        let (cmd_tx, cmd_rx) = bounded::<IoCmd>(slots + 8);
+        let actual_freed = Arc::new(AtomicU64::new(initial_freed));
+        let actual_freed_thr = Arc::clone(&actual_freed);
+
+        let handle = thread::spawn(move || {
+            let mut open_vols: Vec<Option<OpenVol>> = (0..vols.len()).map(|_| None).collect();
+            let mut read_vol = start_vol;
+            let mut read_off = start_off;
+            let mut eof_all = start_vol >= vols.len();
+            let mut eof_sent = false;
+            let mut fatal_err: Option<io::Error> = None;
+
+            let open_read_vol =
+                |idx: usize, off: u64, open_vols: &mut [Option<OpenVol>]| -> io::Result<()> {
+                    if open_vols[idx].is_none() {
+                        let mut f = open_rw_sequential(&vols[idx])?;
+                        if off > 0 {
+                            f.seek(SeekFrom::Start(off))?;
+                        }
+                        open_vols[idx] = Some(OpenVol {
+                            path: vols[idx].clone(),
+                            file: f,
+                            sparse_marked: false,
+                            freed_to: off,
+                        });
+                    }
+                    Ok(())
+                };
+
+            let handle_cmd = |cmd: IoCmd,
+                              open_vols: &mut [Option<OpenVol>],
+                              pool_tx: &Sender<Vec<u8>>,
+                              fatal_err: &mut Option<io::Error>|
+             -> bool {
+                match cmd {
+                    IoCmd::Punch {
+                        buf,
+                        vol_idx,
+                        off_start,
+                        off_end,
+                    } => {
+                        if fatal_err.is_none()
+                            && let Some(ov) = open_vols[vol_idx].as_mut()
+                        {
+                            let start = ov.freed_to.min(off_start);
+                            if off_end > start {
+                                match punch_hole_range(
+                                    &ov.file,
+                                    &mut ov.sparse_marked,
+                                    start,
+                                    off_end - start,
+                                ) {
+                                    Ok(punched_end) => {
+                                        let actual_end = punched_end.unwrap_or(off_end);
+                                        if actual_end > start {
+                                            ov.freed_to = actual_end;
+                                            actual_freed_thr
+                                                .fetch_add(actual_end - start, Ordering::Relaxed);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *fatal_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = pool_tx.send(buf);
+                        true
+                    }
+                    IoCmd::ReturnBuf(buf) => {
+                        let _ = pool_tx.send(buf);
+                        true
+                    }
+                    IoCmd::DeleteVol { vol_idx } => {
+                        if fatal_err.is_none()
+                            && let Some(ov) = open_vols[vol_idx].take()
+                        {
+                            drop(ov.file);
+                            if let Err(e) = fs::remove_file(&ov.path) {
+                                *fatal_err = Some(e);
+                            }
+                        }
+                        true
+                    }
+                    IoCmd::Fence(ack) => {
+                        let res = match fatal_err {
+                            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+                            None => Ok(()),
+                        };
+                        let _ = ack.send(res);
+                        true
+                    }
+                    IoCmd::Shutdown => false,
+                }
+            };
+
+            loop {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if !handle_cmd(cmd, &mut open_vols, &pool_tx, &mut fatal_err) {
+                        return;
+                    }
+                }
+
+                if eof_all || fatal_err.is_some() {
+                    if eof_all && !eof_sent && fatal_err.is_none() {
+                        let _ = ready_tx.send(ReadyMsg::EofAll);
+                        eof_sent = true;
+                    }
+                    match cmd_rx.recv() {
+                        Ok(cmd) => {
+                            if !handle_cmd(cmd, &mut open_vols, &pool_tx, &mut fatal_err) {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                    continue;
+                }
+
+                select! {
+                    recv(cmd_rx) -> msg => match msg {
+                        Ok(cmd) => {
+                            if !handle_cmd(cmd, &mut open_vols, &pool_tx, &mut fatal_err) {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    },
+                    recv(pool_rx) -> msg => match msg {
+                        Ok(mut buf) => {
+                            if let Err(e) = open_read_vol(read_vol, read_off, &mut open_vols) {
+                                let _ = ready_tx.send(ReadyMsg::Err(e));
+                                fatal_err = Some(io::Error::other("open failed"));
+                                continue;
+                            }
+                            let f = &mut open_vols[read_vol].as_mut().unwrap().file;
+                            match read_full(f, &mut buf) {
+                                Ok(0) => {
+                                    let _ = pool_tx.send(buf);
+                                    let _ = ready_tx.send(ReadyMsg::VolEof { vol_idx: read_vol });
+                                    read_vol += 1;
+                                    read_off = 0;
+                                    if read_vol >= vols.len() {
+                                        eof_all = true;
+                                    }
+                                }
+                                Ok(n) => {
+                                    let off_start = read_off;
+                                    read_off += n as u64;
+                                    let _ = ready_tx.send(ReadyMsg::Data {
+                                        buf,
+                                        len: n,
+                                        vol_idx: read_vol,
+                                        off_start,
+                                        off_end: read_off,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ready_tx.send(ReadyMsg::Err(e));
+                                    fatal_err = Some(io::Error::other("read failed"));
+                                }
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        });
+
+        Self {
+            cmd_tx: Some(cmd_tx),
+            ready_rx,
+            actual_freed,
+            handle: Some(handle),
+        }
+    }
+
+    fn send(&self, cmd: IoCmd) -> io::Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("reader I/O worker closed"))?
+            .send(cmd)
+            .map_err(|_| io::Error::other("reader I/O worker exited"))
+    }
+
+    fn fence(&self) -> io::Result<()> {
+        let (tx, rx) = bounded(1);
+        self.send(IoCmd::Fence(tx))?;
+        rx.recv()
+            .map_err(|_| io::Error::other("reader I/O worker exited"))?
+    }
+}
+
+impl Drop for AsyncIo {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(IoCmd::Shutdown);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn open_rw_sequential(p: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+
+    let f = opts
+        .open(p)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?;
+    hint_sequential_file(&f);
+    Ok(f)
+}
+
+pub struct VolumeReader {
+    vols: Vec<PathBuf>,
+    next_vol: usize,
+    cur: Option<(PathBuf, File)>,
+    cur_vol_start: u64,
+    sparse_marked: bool,
+    buf: Vec<u8>,
+    chunk_size: usize,
+    pos: usize,
+    len: usize,
+    /// File offset just past the last byte loaded into `buf`.
+    file_off: u64,
+    /// Everything before this offset of the current file has already been freed.
+    freed_to: u64,
+    mode: Mode,
+    pub freed_total: u64,
+    vols_deleted: usize,
+    read_total: u64,
+    total_size: u64,
+    started: Instant,
+    last_report: Instant,
+    last_bytes: u64,
+    speed: f64,
+    tty: bool,
+    next_mark: u64,
+    show_progress: bool,
+    async_io: Option<AsyncIo>,
+    async_cur_vol: Option<usize>,
+    async_eof: bool,
+    punch_verified: bool,
+    has_reclaimed: bool,
+}
+
+impl VolumeReader {
+    pub fn new(
+        vols: Vec<PathBuf>,
+        chunk: usize,
+        allow_punch: bool,
+        total_size: u64,
+        show_progress: bool,
+    ) -> Self {
+        let slots = if allow_punch {
+            stream_budget().readahead_slots
+        } else {
+            1
+        };
+        let async_io = (allow_punch && slots >= 2 && !vols.is_empty())
+            .then(|| AsyncIo::spawn(vols.clone(), chunk, 0, 0, slots, 0));
+        let buf = if async_io.is_some() {
+            Vec::new()
+        } else {
+            vec![0u8; chunk]
+        };
+
+        VolumeReader {
+            vols,
+            next_vol: 0,
+            cur: None,
+            cur_vol_start: 0,
+            sparse_marked: false,
+            buf,
+            chunk_size: chunk,
+            pos: 0,
+            len: 0,
+            file_off: 0,
+            freed_to: 0,
+            mode: if allow_punch {
+                Mode::Punch
+            } else {
+                Mode::Shift
+            },
+            freed_total: 0,
+            vols_deleted: 0,
+            read_total: 0,
+            total_size,
+            started: Instant::now(),
+            last_report: Instant::now(),
+            last_bytes: 0,
+            speed: 0.0,
+            tty: io::stderr().is_terminal(),
+            next_mark: 10,
+            show_progress,
+            async_io,
+            async_cur_vol: None,
+            async_eof: false,
+            punch_verified: false,
+            has_reclaimed: false,
+        }
+    }
+
+    /// Resume a forward hole-punched extraction from a previously saved global byte offset.
+    pub fn new_resumed(
+        vols: Vec<PathBuf>,
+        orig_sizes: &[u64],
+        resume_global_off: u64,
+        chunk: usize,
+        allow_punch: bool,
+        show_progress: bool,
+    ) -> io::Result<Self> {
+        let total_size: u64 = orig_sizes.iter().sum();
+
+        let mut start = 0u64;
+        let mut target_idx = vols.len();
+        let mut local_off = 0u64;
+        for (i, &sz) in orig_sizes.iter().enumerate() {
+            if resume_global_off < start + sz {
+                target_idx = i;
+                local_off = resume_global_off - start;
+                break;
+            }
+            start += sz;
+        }
+
+        let slots = if allow_punch {
+            stream_budget().readahead_slots
+        } else {
+            1
+        };
+        let use_async = allow_punch && slots >= 2 && target_idx < vols.len();
+        let async_io = use_async.then(|| {
+            AsyncIo::spawn(
+                vols.clone(),
+                chunk,
+                target_idx,
+                local_off,
+                slots,
+                resume_global_off,
+            )
+        });
+        let buf = if async_io.is_some() {
+            Vec::new()
+        } else {
+            vec![0u8; chunk]
+        };
+
+        let mut rdr = VolumeReader {
+            vols,
+            next_vol: target_idx,
+            cur: None,
+            cur_vol_start: start,
+            sparse_marked: false,
+            buf,
+            chunk_size: chunk,
+            pos: 0,
+            len: 0,
+            file_off: local_off,
+            freed_to: local_off,
+            mode: if allow_punch {
+                Mode::Punch
+            } else {
+                Mode::Shift
+            },
+            freed_total: resume_global_off,
+            vols_deleted: target_idx,
+            read_total: resume_global_off,
+            total_size,
+            started: Instant::now(),
+            last_report: Instant::now(),
+            last_bytes: resume_global_off,
+            speed: 0.0,
+            tty: io::stderr().is_terminal(),
+            next_mark: 10,
+            show_progress,
+            async_io,
+            async_cur_vol: use_async.then_some(target_idx),
+            async_eof: false,
+            punch_verified: false,
+            has_reclaimed: resume_global_off > 0,
+        };
+
+        if !use_async && target_idx < rdr.vols.len() {
+            rdr.open_next()?;
+            if local_off > 0
+                && let Some((_, ref mut f)) = rdr.cur
+            {
+                f.seek(SeekFrom::Start(local_off))?;
+                rdr.file_off = local_off;
+                rdr.freed_to = local_off;
+            }
+            rdr.cur_vol_start = start;
+        } else if use_async && target_idx < rdr.vols.len() {
+            rdr.next_vol = target_idx + 1;
+        }
+        Ok(rdr)
+    }
+
+    /// Global byte offset consumed by the caller so far (across the original volume set).
+    #[inline]
+    pub fn global_pos(&self) -> u64 {
+        self.read_total.saturating_sub((self.len - self.pos) as u64)
+    }
+
+    /// True if `self.buf` is empty and the current open file has unfreed consumed bytes that will
+    /// be reclaimed on the next `fill_buf()` / `refill()`.
+    #[inline]
+    pub fn will_reclaim_on_refill(&self) -> bool {
+        self.pos >= self.len
+            && self.file_off > self.freed_to
+            && (self.cur.is_some() || self.async_cur_vol.is_some())
+    }
+
+    /// Wait for any queued background hole-punch operations to finish and surface errors.
+    pub fn sync_reclaimed(&mut self) -> io::Result<()> {
+        if let Some(ref aio) = self.async_io {
+            aio.fence()?;
+            self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// True while nothing has been freed or deleted yet, i.e. the archive can still be re-extracted.
+    pub fn untouched(&self) -> bool {
+        !self.has_reclaimed && self.freed_total == 0 && self.vols_deleted == 0
+    }
+
+    /// Call after a *successful* extraction: removes the volume that is still open
+    /// (the one holding the central directory). Volumes that were never opened are left alone.
+    pub fn finish(&mut self) -> io::Result<()> {
+        if let Some(aio) = self.async_io.take() {
+            aio.fence()?;
+            self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+            drop(aio);
+            if let Some(vol_idx) = self.async_cur_vol.take() {
+                fs::remove_file(&self.vols[vol_idx])?;
+            }
+        } else if let Some((p, f)) = self.cur.take() {
+            drop(f);
+            fs::remove_file(&p)?;
+        }
+        if self.show_progress && self.tty {
+            self.read_total = self.read_total.max(self.total_size);
+            self.draw(true);
+            eprintln!();
+        }
+        if self.next_vol < self.vols.len() {
+            eprintln!(
+                "warning: {} volume(s) were never read and have been left in place: {}",
+                self.vols.len() - self.next_vol,
+                self.vols[self.next_vol..]
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    fn open_next(&mut self) -> io::Result<()> {
+        let p = self.vols[self.next_vol].clone();
+        self.next_vol += 1;
+
+        let f = open_rw_sequential(&p)?;
+
+        self.cur = Some((p, f));
+        self.sparse_marked = false;
+        self.file_off = 0;
+        self.freed_to = 0;
+        Ok(())
+    }
+
+    /// Free the part of the current file that has been fully consumed.
+    fn reclaim(&mut self) -> io::Result<()> {
+        loop {
+            let (start, end) = (self.freed_to, self.file_off);
+            if end <= start {
+                return Ok(());
+            }
+            let file = &mut self.cur.as_mut().unwrap().1;
+            match self.mode {
+                Mode::Punch => {
+                    match punch_hole_range(file, &mut self.sparse_marked, start, end - start) {
+                        Ok(punched_end) => {
+                            let actual_end = punched_end.unwrap_or(end);
+                            if actual_end > start {
+                                self.freed_to = actual_end;
+                                self.freed_total += actual_end - start;
+                                self.has_reclaimed = true;
+                            }
+                            return Ok(());
+                        }
+                        Err(e) if is_punch_unsupported(&e) => {
+                            eprintln!(
+                                "\nnote: filesystem can't punch holes, using slower shift-and-truncate mode"
+                            );
+                            self.mode = Mode::Shift;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Mode::Shift => {
+                    shift_head(file, end, &mut self.buf)?;
+                    self.freed_total += end;
+                    self.has_reclaimed = true;
+                    self.file_off = 0;
+                    self.freed_to = 0;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn refill_async(&mut self) -> io::Result<()> {
+        if self.async_eof {
+            self.pos = 0;
+            self.len = 0;
+            return Ok(());
+        }
+
+        if !self.buf.is_empty() {
+            let old_buf = std::mem::take(&mut self.buf);
+            let vol_idx = self.async_cur_vol.unwrap();
+            let off_start = self.freed_to;
+            let off_end = self.file_off;
+            let sent_punch = if off_end > off_start {
+                if let Some(ref aio) = self.async_io {
+                    aio.send(IoCmd::Punch {
+                        buf: old_buf,
+                        vol_idx,
+                        off_start,
+                        off_end,
+                    })?;
+                    self.freed_to = off_end;
+                    self.freed_total += off_end - off_start;
+                }
+                true
+            } else {
+                if let Some(ref aio) = self.async_io {
+                    aio.send(IoCmd::ReturnBuf(old_buf))?;
+                }
+                false
+            };
+
+            // Verify the first punch on this filesystem succeeds before continuing asynchronously,
+            // so unsupported filesystems (e.g. FAT32/exFAT) fall back cleanly to Shift mode.
+            if sent_punch && !self.punch_verified {
+                let fence_res = self
+                    .async_io
+                    .as_ref()
+                    .map(AsyncIo::fence)
+                    .transpose()
+                    .map(|o| o.unwrap_or(()));
+                match fence_res {
+                    Ok(()) => {
+                        self.punch_verified = true;
+                        self.has_reclaimed = true;
+                        if let Some(ref aio) = self.async_io {
+                            self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+                        }
+                    }
+                    Err(e) if is_punch_unsupported(&e) => {
+                        eprintln!(
+                            "\nnote: filesystem can't punch holes, using slower shift-and-truncate mode"
+                        );
+                        self.async_io = None;
+                        self.async_cur_vol = None;
+                        self.mode = Mode::Shift;
+                        self.buf = vec![0u8; self.chunk_size];
+                        self.next_vol = vol_idx + 1;
+                        let mut f = open_rw_sequential(&self.vols[vol_idx])?;
+                        shift_head(&mut f, off_end, &mut self.buf)?;
+                        self.cur = Some((self.vols[vol_idx].clone(), f));
+                        self.freed_total =
+                            self.freed_total.saturating_sub(off_end - off_start) + off_end;
+                        self.has_reclaimed = true;
+                        self.file_off = 0;
+                        self.freed_to = 0;
+                        return self.refill();
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else if sent_punch {
+                self.has_reclaimed = true;
+                if let Some(ref aio) = self.async_io {
+                    self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+                }
+            }
+        }
+
+        loop {
+            let msg = {
+                let aio = self
+                    .async_io
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("async reader missing"))?;
+                aio.ready_rx
+                    .recv()
+                    .map_err(|_| io::Error::other("reader I/O worker exited"))?
+            };
+            match msg {
+                ReadyMsg::Data {
+                    buf,
+                    len,
+                    vol_idx,
+                    off_start,
+                    off_end,
+                } => {
+                    self.buf = buf;
+                    self.pos = 0;
+                    self.len = len;
+                    self.async_cur_vol = Some(vol_idx);
+                    self.next_vol = self.next_vol.max(vol_idx + 1);
+                    self.file_off = off_end;
+                    self.freed_to = off_start;
+                    self.read_total += len as u64;
+                    if let Some(ref aio) = self.async_io {
+                        self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+                    }
+                    self.report();
+                    return Ok(());
+                }
+                ReadyMsg::VolEof { vol_idx } => {
+                    if let Some(ref aio) = self.async_io {
+                        aio.send(IoCmd::DeleteVol { vol_idx })?;
+                    }
+                    self.has_reclaimed = true;
+                    self.vols_deleted += 1;
+                    self.cur_vol_start += self.file_off;
+                    self.async_cur_vol = None;
+                    self.file_off = 0;
+                    self.freed_to = 0;
+                }
+                ReadyMsg::EofAll => {
+                    if let Some(ref aio) = self.async_io {
+                        aio.fence()?;
+                        self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
+                    }
+                    self.async_eof = true;
+                    self.pos = 0;
+                    self.len = 0;
+                    return Ok(());
+                }
+                ReadyMsg::Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn refill(&mut self) -> io::Result<()> {
+        if self.async_io.is_some() {
+            return self.refill_async();
+        }
+        // Precondition: the whole buffer has been consumed.
+        loop {
+            if self.cur.is_none() {
+                if self.next_vol >= self.vols.len() {
+                    self.pos = 0;
+                    self.len = 0;
+                    return Ok(()); // EOF of the whole set
+                }
+                self.open_next()?;
+            }
+            self.reclaim()?;
+            let n = {
+                let f = &mut self.cur.as_mut().unwrap().1;
+                read_full(f, &mut self.buf)?
+            };
+            if n == 0 {
+                // Volume exhausted -> delete it and continue with the next one.
+                let (p, f) = self.cur.take().unwrap();
+                drop(f);
+                fs::remove_file(&p)?;
+                self.cur_vol_start += self.file_off;
+                self.vols_deleted += 1;
+                continue;
+            }
+            self.pos = 0;
+            self.len = n;
+            self.file_off += n as u64;
+            self.read_total += n as u64;
+            self.report();
+            return Ok(());
+        }
+    }
+
+    fn report(&mut self) {
+        if !self.show_progress {
+            return;
+        }
+        if self.tty {
+            if self.last_report.elapsed() >= Duration::from_millis(200) {
+                self.draw(false);
+            }
+        } else if let Some(pct) = (self.read_total * 100).checked_div(self.total_size) {
+            // Piped / logged: one plain line per 10%.
+            if pct >= self.next_mark {
+                self.next_mark = pct / 10 * 10 + 10;
+                eprintln!(
+                    "  {pct}%  read {} / {}  freed {}",
+                    fmt_bytes(self.read_total),
+                    fmt_bytes(self.total_size),
+                    fmt_bytes(self.freed_total)
+                );
+            }
+        }
+    }
+
+    /// Redraw the in-place progress bar.
+    fn draw(&mut self, last: bool) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_report).as_secs_f64();
+        if dt > 0.0 && !last {
+            let inst = (self.read_total - self.last_bytes) as f64 / dt;
+            self.speed = if self.speed == 0.0 {
+                inst
+            } else {
+                0.7 * self.speed + 0.3 * inst
+            };
+        }
+        self.last_report = now;
+        self.last_bytes = self.read_total;
+
+        let frac = if self.total_size > 0 {
+            (self.read_total as f64 / self.total_size as f64).min(1.0)
+        } else {
+            0.0
+        };
+        const W: usize = 24;
+        let filled = (frac * W as f64) as usize;
+        let bar: String = "#".repeat(filled) + &"-".repeat(W - filled);
+        let eta = if last {
+            format!("done in {}", fmt_secs(self.started.elapsed().as_secs_f64()))
+        } else if self.speed > 1.0 {
+            format!(
+                "ETA {}",
+                fmt_secs((self.total_size.saturating_sub(self.read_total)) as f64 / self.speed)
+            )
+        } else {
+            "ETA --:--".to_string()
+        };
+        eprint!(
+            "\r[{bar}] {:5.1}%  {} / {}  {}/s  {eta}  freed {}      ",
+            frac * 100.0,
+            fmt_bytes(self.read_total),
+            fmt_bytes(self.total_size),
+            fmt_bytes(self.speed as u64),
+            fmt_bytes(self.freed_total)
+        );
+        let _ = io::stderr().flush();
+    }
+}
+
+fn fmt_secs(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+impl BufRead for VolumeReader {
+    #[inline]
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.len {
+            self.refill()?;
+        }
+        Ok(&self.buf[self.pos..self.len])
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.len);
+    }
+}
+
+impl Read for VolumeReader {
+    #[inline]
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let avail = self.fill_buf()?;
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Portable "delete the first `n` bytes of the file".
+/// Leaves the cursor at offset 0. `scratch` must not be empty.
+fn shift_head(f: &mut File, n: u64, scratch: &mut [u8]) -> io::Result<()> {
+    let len = f.metadata()?.len();
+    let (mut r, mut w) = (n, 0u64);
+    while r < len {
+        let want = scratch.len().min((len - r) as usize);
+        f.seek(SeekFrom::Start(r))?;
+        let k = read_full(f, &mut scratch[..want])?;
+        if k == 0 {
+            break;
+        }
+        f.seek(SeekFrom::Start(w))?;
+        f.write_all(&scratch[..k])?;
+        r += k as u64;
+        w += k as u64;
+    }
+    f.set_len(w)?;
+    f.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+/// Advise the OS kernel that the file will be read sequentially.
+pub(crate) fn hint_sequential_file(f: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
+        unsafe {
+            let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
+        unsafe {
+            let _ = libc::fcntl(f.as_raw_fd(), libc::F_RDAHEAD, 1);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = f;
+}
+
+/// Punch a hole in `[off, off + len)` without changing the logical file size.
+/// Returns `Ok(Some(end_offset))` if only a block-aligned prefix was punched, or `Ok(None)`
+/// if the full `[off, off + len)` range was punched.
+#[cfg(target_os = "linux")]
+pub(crate) fn punch_hole_range(
+    f: &File,
+    _sparse_marked: &mut bool,
+    off: u64,
+    len: u64,
+) -> io::Result<Option<u64>> {
+    use std::os::unix::io::AsRawFd;
+    let fd = f.as_raw_fd();
+    // SAFETY: `fd` is a valid open file descriptor owned by `f`.
+    let r = unsafe {
+        libc::fallocate(
+            fd,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            off as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    if r == 0 {
+        // SAFETY: `fd` is valid; evicting consumed pages from the page cache is best-effort.
+        unsafe {
+            let _ = libc::posix_fadvise(
+                fd,
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+        Ok(None)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn punch_hole_range(
+    f: &File,
+    sparse_marked: &mut bool,
+    off: u64,
+    len: u64,
+) -> io::Result<Option<u64>> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileZeroDataInformation {
+        file_offset: i64,
+        beyond_final_zero: i64,
+    }
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let handle = f.as_raw_handle();
+    let mut bytes_returned = 0u32;
+
+    if !*sparse_marked {
+        // SAFETY: `handle` is a valid open file handle owned by `f` with write access.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        *sparse_marked = true;
+    }
+
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+    let info = FileZeroDataInformation {
+        file_offset: i64::try_from(off)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset > i64::MAX"))?,
+        beyond_final_zero: i64::try_from(end)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "end offset > i64::MAX"))?,
+    };
+
+    // SAFETY: `handle` is valid and `info` is a properly initialized `FILE_ZERO_DATA_INFORMATION` struct.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_ZERO_DATA,
+            (&raw const info).cast::<c_void>(),
+            std::mem::size_of::<FileZeroDataInformation>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn punch_hole_range(
+    f: &File,
+    _sparse_marked: &mut bool,
+    off: u64,
+    len: u64,
+) -> io::Result<Option<u64>> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = f.as_raw_fd();
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `fd` is a valid open descriptor and `st` points to writable `statvfs` storage.
+    let blk = unsafe {
+        if libc::fstatvfs(fd, st.as_mut_ptr()) == 0 {
+            let st = st.assume_init();
+            #[allow(clippy::unnecessary_cast)]
+            (st.f_frsize as u64).max(4096)
+        } else {
+            4096
+        }
+    };
+
+    let align_up = |v: u64| v.div_ceil(blk) * blk;
+    let align_down = |v: u64| (v / blk) * blk;
+
+    let start = align_up(off);
+    let end = align_down(off.saturating_add(len));
+    if end <= start {
+        return Ok(Some(off));
+    }
+
+    let arg = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: start as libc::off_t,
+        fp_length: (end - start) as libc::off_t,
+    };
+    // SAFETY: `fd` is a valid open descriptor and `arg` is a valid `fpunchhole_t` value.
+    let r = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &arg) };
+    if r == 0 {
+        Ok(Some(end))
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub(crate) fn punch_hole_range(
+    _f: &File,
+    _sparse_marked: &mut bool,
+    _off: u64,
+    _len: u64,
+) -> io::Result<Option<u64>> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+pub(crate) fn is_punch_unsupported(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        if matches!(
+            e.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION) | Some(ERROR_NOT_SUPPORTED)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Probe whether the filesystem containing `dir` supports O(1) sparse hole punching
+/// without modifying any archive files.
+pub fn probe_punch_supported(dir: &Path) -> bool {
+    let probe = dir.join(format!(".rzr_punch_probe_{}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(true);
+    let Ok(f) = opts.open(&probe) else {
+        return false;
+    };
+    let ok = if f.set_len(4096).is_ok() {
+        let mut sparse = false;
+        punch_hole_range(&f, &mut sparse, 0, 4096).is_ok()
+    } else {
+        false
+    };
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// Random-access `Read + Seek` + O(1) reverse tail-truncation across a multi-volume archive set.
+pub struct ReverseVolSet {
+    vols: Vec<PathBuf>,
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    files: Vec<Option<File>>,
+    deleted: Vec<bool>,
+    pos: u64,
+    total_orig_size: u64,
+    pub reclaimed_total: u64,
+}
+
+impl ReverseVolSet {
+    pub fn open(vols: Vec<PathBuf>, orig_sizes: &[u64]) -> io::Result<Self> {
+        let mut starts = Vec::with_capacity(vols.len());
+        let mut ends = Vec::with_capacity(vols.len());
+        let mut files = Vec::with_capacity(vols.len());
+        let mut deleted = Vec::with_capacity(vols.len());
+        let mut off = 0u64;
+        for (p, &sz) in vols.iter().zip(orig_sizes.iter()) {
+            starts.push(off);
+            ends.push(off + sz);
+            off += sz;
+            files.push(None);
+            deleted.push(!p.exists());
+        }
+        Ok(Self {
+            vols,
+            starts,
+            ends,
+            files,
+            deleted,
+            pos: 0,
+            total_orig_size: off,
+            reclaimed_total: 0,
+        })
+    }
+
+    pub fn starts(&self) -> &[u64] {
+        &self.starts
+    }
+
+    pub fn total_orig_size(&self) -> u64 {
+        self.total_orig_size
+    }
+
+    fn ensure_file(&mut self, idx: usize) -> io::Result<&mut File> {
+        if self.files[idx].is_none() {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+                opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+            }
+            let f = opts.open(&self.vols[idx]).map_err(|e| {
+                io::Error::new(e.kind(), format!("{}: {e}", self.vols[idx].display()))
+            })?;
+            self.files[idx] = Some(f);
+        }
+        Ok(self.files[idx].as_mut().unwrap())
+    }
+
+    /// Shrink the volume set from the tail down to `new_global_end` in O(1), deleting any
+    /// trailing volumes that fall completely at or past `new_global_end`.
+    pub fn truncate_to(&mut self, new_global_end: u64) -> io::Result<()> {
+        for idx in (0..self.vols.len()).rev() {
+            if self.deleted[idx] {
+                continue;
+            }
+            let start = self.starts[idx];
+            if new_global_end <= start {
+                let cur_len = fs::metadata(&self.vols[idx]).map(|m| m.len()).unwrap_or(0);
+                let _ = self.files[idx].take();
+                fs::remove_file(&self.vols[idx])?;
+                self.deleted[idx] = true;
+                self.reclaimed_total += cur_len;
+            } else {
+                let target_local = new_global_end - start;
+                let cur_len = fs::metadata(&self.vols[idx]).map(|m| m.len()).unwrap_or(0);
+                if target_local < cur_len {
+                    let f = self.ensure_file(idx)?;
+                    f.set_len(target_local)?;
+                    self.reclaimed_total += cur_len - target_local;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete all remaining volumes once extraction completes cleanly.
+    pub fn delete_all(&mut self) -> io::Result<()> {
+        for idx in (0..self.vols.len()).rev() {
+            let _ = self.files[idx].take();
+            if !self.deleted[idx] && self.vols[idx].exists() {
+                let cur_len = fs::metadata(&self.vols[idx]).map(|m| m.len()).unwrap_or(0);
+                fs::remove_file(&self.vols[idx])?;
+                self.deleted[idx] = true;
+                self.reclaimed_total += cur_len;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Read for ReverseVolSet {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.total_orig_size || buf.is_empty() {
+            return Ok(0);
+        }
+        let idx = self
+            .ends
+            .partition_point(|&e| e <= self.pos)
+            .min(self.vols.len() - 1);
+        if self.deleted[idx] {
+            return Err(io::Error::other(format!(
+                "attempted to read already-deleted volume {}",
+                self.vols[idx].display()
+            )));
+        }
+        let local_off = self.pos - self.starts[idx];
+        let want = buf.len().min((self.ends[idx] - self.pos) as usize);
+        let f = self.ensure_file(idx)?;
+        f.seek(SeekFrom::Start(local_off))?;
+        let n = f.read(&mut buf[..want])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ReverseVolSet {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(p) => i128::from(p),
+            SeekFrom::End(p) => i128::from(self.total_orig_size) + i128::from(p),
+            SeekFrom::Current(p) => i128::from(self.pos) + i128::from(p),
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start of volume set",
+            ));
+        }
+        self.pos = (next as u64).min(self.total_orig_size);
+        Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rzr_reader_test_{}_{name}", std::process::id()));
+        p
+    }
+
+    #[test]
+    fn volume_reader_punch_and_shift_roundtrip() {
+        let data: Vec<u8> = (0..(256 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+        for allow_punch in [true, false] {
+            let p1 = temp_path(if allow_punch {
+                "punch_1.bin"
+            } else {
+                "shift_1.bin"
+            });
+            let p2 = temp_path(if allow_punch {
+                "punch_2.bin"
+            } else {
+                "shift_2.bin"
+            });
+            let mid = data.len() / 2;
+            fs::write(&p1, &data[..mid]).unwrap();
+            fs::write(&p2, &data[mid..]).unwrap();
+
+            let mut rdr = VolumeReader::new(
+                vec![p1.clone(), p2.clone()],
+                64 << 10,
+                allow_punch,
+                data.len() as u64,
+                false,
+            );
+            let mut out = Vec::new();
+            rdr.read_to_end(&mut out).unwrap();
+            rdr.finish().unwrap();
+
+            assert_eq!(out, data);
+            assert!(!p1.exists());
+            assert!(!p2.exists());
+        }
+    }
+}

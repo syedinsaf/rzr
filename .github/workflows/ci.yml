@@ -1,0 +1,170 @@
+name: CI - Build & Test
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BIN_NAME: rzr
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # =========================
+  # Linux Matrix
+  # =========================
+  linux:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            name: Linux (GNU x86_64)
+            test: true
+          - target: x86_64-unknown-linux-musl
+            name: Linux (musl static x86_64)
+            test: false
+          - target: aarch64-unknown-linux-gnu
+            name: Linux (ARM64)
+            test: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            sudo apt-get install -y musl-tools
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
+
+      - name: Configure ARM64 toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+
+      - name: Check formatting & lints
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run Unit Tests
+        if: matrix.test == true
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build Binary (Release)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+  # =========================
+  # Windows Matrix
+  # =========================
+  windows:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            name: Windows (MSVC x86_64)
+            runner: windows-latest
+            test: true
+          - target: aarch64-pc-windows-msvc
+            name: Windows (MSVC ARM64)
+            runner: windows-11-arm
+            test: true
+          - target: x86_64-pc-windows-gnu
+            name: Windows (GNU x86_64)
+            runner: windows-latest
+            test: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check lints
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run Unit Tests
+        if: matrix.test == true
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build Binary (Release)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+  # =========================
+  # macOS Matrix
+  # =========================
+  macos:
+    name: ${{ matrix.name }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            name: macOS (Intel x86_64)
+          - target: aarch64-apple-darwin
+            name: macOS (Apple Silicon ARM64)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check lints
+        run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Run Unit Tests
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build Binary (Release)
+        run: cargo build --release --locked --target ${{ matrix.target }}

@@ -1,0 +1,61 @@
+[package]
+name = "rzr"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Syed Insaf <syedinsaf@proton.me>"]
+description = "RZR: Extract huge ZIP/RAR/7z/TAR archives on a nearly-full disk by freeing each part as soon as it has been extracted"
+repository = "https://github.com/syedinsaf/rzr"
+license = "Apache-2.0"
+keywords = ["archive", "unzip", "cli", "extraction", "compression"]
+categories = ["command-line-utilities"]
+readme = "README.md"
+exclude = [
+  ".cargo/",
+  ".github/",
+  ".gitignore",
+]
+
+[dependencies]
+aes = "0.9"
+anyhow = "1.0"
+bzip2 = "0.6"
+clap = { version = "4.6", features = ["derive"] }
+crc32fast = "1"
+crossbeam-channel = "0.5"
+deflate64 = "0.1"
+encoding_rs = "0.8"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+hmac = "0.13"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "optimization", "xz"] }
+mimalloc = "0.1"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd", "zstd", "lz4", "brotli"] }
+sha1 = "0.11"
+tar = { version = "0.4", default-features = false }
+zstd = "0.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints.cargo]
+unused_dependencies = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+panic = "abort"
+overflow-checks = true
+incremental = false

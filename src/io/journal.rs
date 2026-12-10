@@ -1,0 +1,467 @@
+//! Crash-safe atomic binary journal for resumable extraction.
+//!
+//! Format: `RZRJ0001` (8 bytes) | `crc32` (u32 LE) | `payload`.
+//! Writes go to `<journal>.tmp`, `sync_all()`, and atomically rename over `<journal>`.
+
+use anyhow::{Context, Result, bail};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 8] = b"RZRJ0001";
+
+#[derive(Debug, Clone)]
+pub struct ZipEntryMeta {
+    pub name: String,
+    pub flags: u16,
+    pub method: u16,
+    pub time: u16,
+    pub crc: u32,
+    pub csize: u64,
+    pub usize_: u64,
+    pub zip64: bool,
+    pub aes_version: u16,
+    pub aes_strength: u8,
+    pub aes_real_method: u16,
+    pub vol_idx: u32,
+    pub lh_offset: u64,
+    pub global_lh_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TarEntryMeta {
+    pub name: String,
+    pub is_dir: bool,
+    pub header_global_off: u64,
+    pub data_global_off: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum Journal {
+    ReverseZip {
+        vol_paths: Vec<String>,
+        vol_sizes: Vec<u64>,
+        entries: Vec<ZipEntryMeta>,
+        completed: usize,
+    },
+    ForwardZip {
+        vol_paths: Vec<String>,
+        vol_sizes: Vec<u64>,
+        entry_idx: usize,
+        entry_global_start: u64,
+        entry_data_start: u64,
+        entry_written: u64,
+        entry_crc: u32,
+        archive_freed_to: u64,
+        files: u64,
+        dirs: u64,
+        bytes: u64,
+        cur_meta: Option<ZipEntryMeta>,
+    },
+    ReverseTar {
+        vol_paths: Vec<String>,
+        vol_sizes: Vec<u64>,
+        entries: Vec<TarEntryMeta>,
+        completed: usize,
+    },
+    ReverseSevenZ {
+        vol_paths: Vec<String>,
+        vol_sizes: Vec<u64>,
+        sig_header: [u8; 32],
+        next_header_off: u64,
+        next_header: Vec<u8>,
+        block_starts: Vec<u64>,
+        completed_blocks: usize,
+    },
+}
+
+pub fn journal_path(dir: &Path, base: &str) -> PathBuf {
+    dir.join(format!(".{base}.rzr.journal"))
+}
+
+pub fn remove_journal(path: &Path) {
+    let _ = fs::remove_file(path);
+    let tmp = tmp_path(path);
+    let _ = fs::remove_file(tmp);
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+pub fn save(path: &Path, j: &Journal) -> Result<()> {
+    let mut payload = Vec::with_capacity(4096);
+    encode_journal(&mut payload, j);
+    let crc = crc32fast::hash(&payload);
+
+    let tmp = tmp_path(path);
+    {
+        let mut f = File::create(&tmp)
+            .with_context(|| format!("failed to write journal {}", tmp.display()))?;
+        f.write_all(MAGIC)?;
+        f.write_all(&crc.to_le_bytes())?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed to commit journal {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load(path: &Path) -> Result<Option<Journal>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    File::open(path)
+        .with_context(|| format!("failed to open journal {}", path.display()))?
+        .read_to_end(&mut data)?;
+
+    if data.len() < 12 || &data[..8] != MAGIC {
+        bail!("corrupt journal header in {}", path.display());
+    }
+    let exp_crc = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let payload = &data[12..];
+    if crc32fast::hash(payload) != exp_crc {
+        bail!("corrupt journal checksum in {}", path.display());
+    }
+    let mut cur = payload;
+    let j = decode_journal(&mut cur)?;
+    Ok(Some(j))
+}
+
+// ---------------------------------------------------------------- binary codec
+
+fn put_u8(w: &mut Vec<u8>, v: u8) {
+    w.push(v);
+}
+fn put_u16(w: &mut Vec<u8>, v: u16) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u32(w: &mut Vec<u8>, v: u32) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(w: &mut Vec<u8>, v: u64) {
+    w.extend_from_slice(&v.to_le_bytes());
+}
+fn put_str(w: &mut Vec<u8>, s: &str) {
+    put_u32(w, s.len() as u32);
+    w.extend_from_slice(s.as_bytes());
+}
+fn put_vols(w: &mut Vec<u8>, paths: &[String], sizes: &[u64]) {
+    put_u32(w, paths.len() as u32);
+    for (p, &s) in paths.iter().zip(sizes.iter()) {
+        put_str(w, p);
+        put_u64(w, s);
+    }
+}
+fn put_zip_meta(w: &mut Vec<u8>, e: &ZipEntryMeta) {
+    put_str(w, &e.name);
+    put_u16(w, e.flags);
+    put_u16(w, e.method);
+    put_u16(w, e.time);
+    put_u32(w, e.crc);
+    put_u64(w, e.csize);
+    put_u64(w, e.usize_);
+    put_u8(w, u8::from(e.zip64));
+    put_u16(w, e.aes_version);
+    put_u8(w, e.aes_strength);
+    put_u16(w, e.aes_real_method);
+    put_u32(w, e.vol_idx);
+    put_u64(w, e.lh_offset);
+    put_u64(w, e.global_lh_offset);
+}
+
+fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
+    match j {
+        Journal::ReverseZip {
+            vol_paths,
+            vol_sizes,
+            entries,
+            completed,
+        } => {
+            put_u8(w, 1);
+            put_vols(w, vol_paths, vol_sizes);
+            put_u32(w, entries.len() as u32);
+            for e in entries {
+                put_zip_meta(w, e);
+            }
+            put_u64(w, *completed as u64);
+        }
+        Journal::ForwardZip {
+            vol_paths,
+            vol_sizes,
+            entry_idx,
+            entry_global_start,
+            entry_data_start,
+            entry_written,
+            entry_crc,
+            archive_freed_to,
+            files,
+            dirs,
+            bytes,
+            cur_meta,
+        } => {
+            put_u8(w, 2);
+            put_vols(w, vol_paths, vol_sizes);
+            put_u64(w, *entry_idx as u64);
+            put_u64(w, *entry_global_start);
+            put_u64(w, *entry_data_start);
+            put_u64(w, *entry_written);
+            put_u32(w, *entry_crc);
+            put_u64(w, *archive_freed_to);
+            put_u64(w, *files);
+            put_u64(w, *dirs);
+            put_u64(w, *bytes);
+            match cur_meta {
+                Some(m) => {
+                    put_u8(w, 1);
+                    put_zip_meta(w, m);
+                }
+                None => put_u8(w, 0),
+            }
+        }
+        Journal::ReverseTar {
+            vol_paths,
+            vol_sizes,
+            entries,
+            completed,
+        } => {
+            put_u8(w, 3);
+            put_vols(w, vol_paths, vol_sizes);
+            put_u32(w, entries.len() as u32);
+            for e in entries {
+                put_str(w, &e.name);
+                put_u8(w, u8::from(e.is_dir));
+                put_u64(w, e.header_global_off);
+                put_u64(w, e.data_global_off);
+                put_u64(w, e.size);
+            }
+            put_u64(w, *completed as u64);
+        }
+        Journal::ReverseSevenZ {
+            vol_paths,
+            vol_sizes,
+            sig_header,
+            next_header_off,
+            next_header,
+            block_starts,
+            completed_blocks,
+        } => {
+            put_u8(w, 4);
+            put_vols(w, vol_paths, vol_sizes);
+            w.extend_from_slice(sig_header);
+            put_u64(w, *next_header_off);
+            put_u32(w, next_header.len() as u32);
+            w.extend_from_slice(next_header);
+            put_u32(w, block_starts.len() as u32);
+            for &s in block_starts {
+                put_u64(w, s);
+            }
+            put_u64(w, *completed_blocks as u64);
+        }
+    }
+}
+
+fn take<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    if cur.len() < n {
+        bail!("truncated journal payload");
+    }
+    let (a, b) = cur.split_at(n);
+    *cur = b;
+    Ok(a)
+}
+fn get_u8(cur: &mut &[u8]) -> Result<u8> {
+    Ok(take(cur, 1)?[0])
+}
+fn get_u16(cur: &mut &[u8]) -> Result<u16> {
+    Ok(u16::from_le_bytes(take(cur, 2)?.try_into().unwrap()))
+}
+fn get_u32(cur: &mut &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(take(cur, 4)?.try_into().unwrap()))
+}
+fn get_u64(cur: &mut &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(take(cur, 8)?.try_into().unwrap()))
+}
+fn get_str(cur: &mut &[u8]) -> Result<String> {
+    let len = get_u32(cur)? as usize;
+    let b = take(cur, len)?;
+    Ok(std::str::from_utf8(b)?.to_owned())
+}
+fn get_vols(cur: &mut &[u8]) -> Result<(Vec<String>, Vec<u64>)> {
+    let n = get_u32(cur)? as usize;
+    let mut paths = Vec::with_capacity(n);
+    let mut sizes = Vec::with_capacity(n);
+    for _ in 0..n {
+        paths.push(get_str(cur)?);
+        sizes.push(get_u64(cur)?);
+    }
+    Ok((paths, sizes))
+}
+fn get_zip_meta(cur: &mut &[u8]) -> Result<ZipEntryMeta> {
+    Ok(ZipEntryMeta {
+        name: get_str(cur)?,
+        flags: get_u16(cur)?,
+        method: get_u16(cur)?,
+        time: get_u16(cur)?,
+        crc: get_u32(cur)?,
+        csize: get_u64(cur)?,
+        usize_: get_u64(cur)?,
+        zip64: get_u8(cur)? != 0,
+        aes_version: get_u16(cur)?,
+        aes_strength: get_u8(cur)?,
+        aes_real_method: get_u16(cur)?,
+        vol_idx: get_u32(cur)?,
+        lh_offset: get_u64(cur)?,
+        global_lh_offset: get_u64(cur)?,
+    })
+}
+
+fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
+    match get_u8(cur)? {
+        1 => {
+            let (vol_paths, vol_sizes) = get_vols(cur)?;
+            let n = get_u32(cur)? as usize;
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                entries.push(get_zip_meta(cur)?);
+            }
+            let completed = get_u64(cur)? as usize;
+            Ok(Journal::ReverseZip {
+                vol_paths,
+                vol_sizes,
+                entries,
+                completed,
+            })
+        }
+        2 => {
+            let (vol_paths, vol_sizes) = get_vols(cur)?;
+            let entry_idx = get_u64(cur)? as usize;
+            let entry_global_start = get_u64(cur)?;
+            let entry_data_start = get_u64(cur)?;
+            let entry_written = get_u64(cur)?;
+            let entry_crc = get_u32(cur)?;
+            let archive_freed_to = get_u64(cur)?;
+            let files = get_u64(cur)?;
+            let dirs = get_u64(cur)?;
+            let bytes = get_u64(cur)?;
+            let cur_meta = if get_u8(cur)? != 0 {
+                Some(get_zip_meta(cur)?)
+            } else {
+                None
+            };
+            Ok(Journal::ForwardZip {
+                vol_paths,
+                vol_sizes,
+                entry_idx,
+                entry_global_start,
+                entry_data_start,
+                entry_written,
+                entry_crc,
+                archive_freed_to,
+                files,
+                dirs,
+                bytes,
+                cur_meta,
+            })
+        }
+        3 => {
+            let (vol_paths, vol_sizes) = get_vols(cur)?;
+            let n = get_u32(cur)? as usize;
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                entries.push(TarEntryMeta {
+                    name: get_str(cur)?,
+                    is_dir: get_u8(cur)? != 0,
+                    header_global_off: get_u64(cur)?,
+                    data_global_off: get_u64(cur)?,
+                    size: get_u64(cur)?,
+                });
+            }
+            let completed = get_u64(cur)? as usize;
+            Ok(Journal::ReverseTar {
+                vol_paths,
+                vol_sizes,
+                entries,
+                completed,
+            })
+        }
+        4 => {
+            let (vol_paths, vol_sizes) = get_vols(cur)?;
+            let sig_header: [u8; 32] = take(cur, 32)?.try_into().unwrap();
+            let next_header_off = get_u64(cur)?;
+            let nh_len = get_u32(cur)? as usize;
+            let next_header = take(cur, nh_len)?.to_vec();
+            let nb = get_u32(cur)? as usize;
+            let mut block_starts = Vec::with_capacity(nb);
+            for _ in 0..nb {
+                block_starts.push(get_u64(cur)?);
+            }
+            let completed_blocks = get_u64(cur)? as usize;
+            Ok(Journal::ReverseSevenZ {
+                vol_paths,
+                vol_sizes,
+                sig_header,
+                next_header_off,
+                next_header,
+                block_starts,
+                completed_blocks,
+            })
+        }
+        tag => bail!("unknown journal variant {tag}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_roundtrip_and_crc_protection() {
+        let p = std::env::temp_dir().join(format!("rzr_jtest_{}.journal", std::process::id()));
+        let j = Journal::ReverseZip {
+            vol_paths: vec!["a.zip".into()],
+            vol_sizes: vec![12345],
+            entries: vec![ZipEntryMeta {
+                name: "dir/file.bin".into(),
+                flags: 0x800,
+                method: 8,
+                time: 42,
+                crc: 0xdead_beef,
+                csize: 500,
+                usize_: 1000,
+                zip64: false,
+                aes_version: 0,
+                aes_strength: 0,
+                aes_real_method: 0,
+                vol_idx: 0,
+                lh_offset: 0,
+                global_lh_offset: 0,
+            }],
+            completed: 1,
+        };
+        save(&p, &j).unwrap();
+        let loaded = load(&p).unwrap().unwrap();
+        match loaded {
+            Journal::ReverseZip {
+                completed, entries, ..
+            } => {
+                assert_eq!(completed, 1);
+                assert_eq!(entries[0].name, "dir/file.bin");
+                assert_eq!(entries[0].crc, 0xdead_beef);
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        // Corrupt 1 byte -> must reject
+        let mut raw = fs::read(&p).unwrap();
+        raw[15] ^= 0x55;
+        fs::write(&p, raw).unwrap();
+        assert!(load(&p).is_err());
+
+        remove_journal(&p);
+    }
+}
