@@ -45,6 +45,16 @@ fn preallocate_extents(file: &File, expected_size: u64) {
     let _ = (file, expected_size);
 }
 
+/// Flush directory metadata to disk on Unix before reclaiming source archive bytes.
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 pub(crate) struct PipeWriter {
     msg_tx: Option<Sender<WriterMsg>>,
     pool_rx: Receiver<Vec<u8>>,
@@ -110,7 +120,7 @@ impl PipeWriter {
                     }
                     WriterMsg::CloseAsync => {
                         if let Some((mut f, _)) = active.take()
-                            && let Err(e) = f.flush()
+                            && let Err(e) = f.flush().and_then(|()| f.sync_all())
                             && pending_err.is_none()
                         {
                             pending_err = Some(e);
@@ -280,7 +290,10 @@ impl OutSink<'_> {
     pub(crate) fn finish(self) -> io::Result<()> {
         match self {
             OutSink::Discard => Ok(()),
-            OutSink::Direct(mut w) => w.flush(),
+            OutSink::Direct(mut w) => {
+                w.flush()?;
+                w.get_ref().sync_all()
+            }
             OutSink::Pipelined(p) => p.finish_file(),
         }
     }

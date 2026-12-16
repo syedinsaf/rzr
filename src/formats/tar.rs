@@ -8,12 +8,123 @@ use crate::io::journal::{self, Journal, TarEntryMeta};
 use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::writer::{
     OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file, safe_join,
+    sync_dir,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use rayon::prelude::*;
 use std::fs;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use tar::{Archive, EntryType};
+
+fn apply_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+fn create_symlink_safe(target: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if dest.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(dest);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dest)
+            .with_context(|| format!("failed to create symlink {}", dest.display()))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let is_dir = target.is_dir();
+        let res = if is_dir {
+            std::os::windows::fs::symlink_dir(target, dest)
+        } else {
+            std::os::windows::fs::symlink_file(target, dest)
+        };
+        res.with_context(|| {
+            format!(
+                "failed to create symlink {} (on Windows enable Developer Mode or run with --keep)",
+                dest.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn ensure_no_symlink_ancestors(out: &Path, path: &Path, check_leaf: bool) -> Result<()> {
+    let rel = path.strip_prefix(out).unwrap_or(path);
+    let mut cur = out.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    let limit = if check_leaf {
+        comps.len()
+    } else {
+        comps.len().saturating_sub(1)
+    };
+    for comp in comps.into_iter().take(limit) {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "refusing to traverse or link symlinked path: {}",
+                cur.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_symlink_target(out: &Path, dest: &Path, link_raw: &str) -> Result<PathBuf> {
+    let link_path = Path::new(link_raw);
+    if link_path.is_absolute()
+        || link_raw.starts_with('/')
+        || link_raw.starts_with('\\')
+        || link_raw.contains('\0')
+    {
+        bail!("refusing absolute or invalid symlink target: {link_raw:?}");
+    }
+    let bytes = link_raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        bail!("refusing drive-prefixed symlink target: {link_raw:?}");
+    }
+
+    let dest_rel = dest.strip_prefix(out).unwrap_or(dest);
+    let parent_rel = dest_rel.parent().unwrap_or_else(|| Path::new(""));
+    let depth = parent_rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .count();
+
+    let mut leading_ups = 0usize;
+    let mut seen_normal = false;
+    for part in link_raw.replace('\\', "/").split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if seen_normal {
+                    bail!("unsafe symlink target with non-leading '..' component: {link_raw:?}");
+                }
+                leading_ups += 1;
+                if leading_ups > depth {
+                    bail!("unsafe symlink target escaping output directory: {link_raw:?}");
+                }
+            }
+            _ => seen_normal = true,
+        }
+    }
+    Ok(link_path.to_path_buf())
+}
 
 fn is_dot_root(name: &str) -> bool {
     let mut saw_dot = false;
@@ -27,6 +138,75 @@ fn is_dot_root(name: &str) -> bool {
     saw_dot
 }
 
+fn check_pax_sparse<R: Read>(ent: &mut tar::Entry<'_, R>, raw_path: &str) -> Result<()> {
+    if let Ok(Some(exts)) = ent.pax_extensions() {
+        for ext in exts.flatten() {
+            if let Ok(key) = ext.key()
+                && key.starts_with("GNU.sparse.")
+            {
+                bail!(
+                    "{raw_path}: PAX GNU.sparse.* sparse files are not supported (cannot reconstruct sparse map safely)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pre-validate TAR stream entries (paths, symlinks, special files, PAX sparse) without writing or freeing.
+pub fn prevalidate_stream(vols: &[PathBuf], comp: TarCompression, out: &Path) -> Result<()> {
+    let total_size: u64 = vols
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
+    let mut rdr = VolumeReader::new_keep(vols.to_vec(), 256 << 10, total_size, false);
+    let src: Box<dyn Read + '_> = match comp {
+        TarCompression::None => Box::new(&mut rdr),
+        TarCompression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&mut rdr)),
+        TarCompression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(&mut rdr)),
+        TarCompression::Xz => Box::new(lzma_rust2::XzReader::new(&mut rdr, true)),
+        TarCompression::Lzma => Box::new(
+            lzma_rust2::LzmaReader::new_mem_limit(&mut rdr, u32::MAX, None)
+                .map_err(|e| anyhow!("invalid LZMA stream: {e}"))?,
+        ),
+        TarCompression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(&mut rdr)?),
+    };
+    let mut ar = Archive::new(src);
+    for ent in ar.entries()? {
+        let mut ent = ent?;
+        let raw_path = ent.path()?.to_string_lossy().into_owned();
+        let etype = ent.header().entry_type();
+        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
+            bail!(
+                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
+            );
+        }
+        check_pax_sparse(&mut ent, &raw_path)?;
+        if etype.is_dir() && is_dot_root(&raw_path) {
+            continue;
+        }
+        let dest = safe_join(out, &raw_path)?;
+        if etype == EntryType::Symlink {
+            let link_raw = ent
+                .link_name()?
+                .ok_or_else(|| anyhow!("{raw_path}: symlink missing target"))?
+                .to_string_lossy()
+                .into_owned();
+            let _ = resolve_symlink_target(out, &dest, &link_raw)?;
+        } else if etype == EntryType::Link {
+            let link_raw = ent
+                .link_name()?
+                .ok_or_else(|| anyhow!("{raw_path}: hardlink missing target"))?
+                .to_string_lossy()
+                .into_owned();
+            let _ = safe_join(out, &link_raw)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn extract(
     rdr: &mut VolumeReader,
     comp: TarCompression,
@@ -36,6 +216,7 @@ pub fn extract(
     let mut sum = Summary::default();
     let mut scratch = vec![0u8; SCRATCH_SIZE];
     let mut pipe = PipeWriter::new();
+    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
 
     let src: Box<dyn Read + '_> = match comp {
         TarCompression::None => Box::new(&mut *rdr),
@@ -55,19 +236,12 @@ pub fn extract(
         let raw_path = ent.path()?.to_string_lossy().into_owned();
         let etype = ent.header().entry_type();
 
-        if matches!(
-            etype,
-            EntryType::Symlink
-                | EntryType::Link
-                | EntryType::Fifo
-                | EntryType::Char
-                | EntryType::Block
-        ) {
-            if verbose {
-                eprintln!("\n  [skipping non-regular entry: {raw_path}]");
-            }
-            continue;
+        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
+            bail!(
+                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
+            );
         }
+        check_pax_sparse(&mut ent, &raw_path)?;
 
         if etype.is_dir() && is_dot_root(&raw_path) {
             fs::create_dir_all(out)?;
@@ -80,8 +254,45 @@ pub fn extract(
             eprintln!("\n  {raw_path}");
         }
 
+        if etype == EntryType::Symlink {
+            ensure_no_symlink_ancestors(out, &dest, false)?;
+            let link_raw = ent
+                .link_name()?
+                .ok_or_else(|| anyhow!("{raw_path}: symlink missing target"))?
+                .to_string_lossy()
+                .into_owned();
+            let target = resolve_symlink_target(out, &dest, &link_raw)?;
+            create_symlink_safe(&target, &dest)?;
+            continue;
+        }
+
+        if etype == EntryType::Link {
+            ensure_no_symlink_ancestors(out, &dest, true)?;
+            let link_raw = ent
+                .link_name()?
+                .ok_or_else(|| anyhow!("{raw_path}: hardlink missing target"))?
+                .to_string_lossy()
+                .into_owned();
+            let target = safe_join(out, &link_raw)?;
+            ensure_no_symlink_ancestors(out, &target, true)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if dest.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&dest);
+            }
+            fs::hard_link(&target, &dest)
+                .with_context(|| format!("{raw_path}: hardlink to {} failed", target.display()))?;
+            sum.files += 1;
+            continue;
+        }
+
+        ensure_no_symlink_ancestors(out, &dest, true)?;
         if etype.is_dir() {
             fs::create_dir_all(&dest)?;
+            if let Ok(mode) = ent.header().mode() {
+                deferred_dir_modes.push((dest, mode));
+            }
             sum.dirs += 1;
             continue;
         }
@@ -89,7 +300,8 @@ pub fn extract(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let decl_size = ent.header().size().unwrap_or(0);
+        let mode = ent.header().mode().unwrap_or(0o644);
+        let decl_size = ent.size();
         let file = create_output_file(&dest)?;
         let mut sink = if decl_size >= PIPE_THRESHOLD {
             pipe.begin_file_sized(file, decl_size)?;
@@ -112,6 +324,7 @@ pub fn extract(
         }
         sink.finish()
             .with_context(|| format!("{raw_path}: write failed"))?;
+        apply_unix_mode(&dest, mode);
         sum.files += 1;
         sum.bytes += written;
     }
@@ -120,8 +333,64 @@ pub fn extract(
     let mut inner = ar.into_inner();
     io::copy(&mut inner, &mut io::sink())?;
     pipe.finish_all()?;
+    deferred_dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, mode) in deferred_dir_modes {
+        apply_unix_mode(&dir, mode);
+    }
+    sync_dir(out);
 
     Ok(sum)
+}
+
+/// Sum uncompressed file sizes of an uncompressed `.tar` volume set without modifying any files.
+/// Returns `(total_uncompressed, max_entry_uncompressed, entry_count)`.
+pub fn preflight_size(vols: &[PathBuf]) -> Result<(u64, u64, usize)> {
+    let vol_sizes: Vec<u64> = vols
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut rvs = ReverseVolSet::open_readonly(vols.to_vec(), &vol_sizes)?;
+    rvs.seek(SeekFrom::Start(0))?;
+    let mut ar = Archive::new(&mut rvs);
+    let mut total = 0u64;
+    let mut max_entry = 0u64;
+    let mut entry_count = 0usize;
+    for ent in ar.entries_with_seek()? {
+        let mut ent = ent?;
+        let raw_path = ent.path()?.to_string_lossy().into_owned();
+        let etype = ent.header().entry_type();
+        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
+            bail!(
+                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
+            );
+        }
+        check_pax_sparse(&mut ent, &raw_path)?;
+        if !etype.is_dir() || !is_dot_root(&raw_path) {
+            let dest = safe_join(Path::new("."), &raw_path)?;
+            if etype == EntryType::Symlink {
+                let link_raw = ent
+                    .link_name()?
+                    .ok_or_else(|| anyhow!("{raw_path}: symlink missing target"))?
+                    .to_string_lossy()
+                    .into_owned();
+                let _ = resolve_symlink_target(Path::new("."), &dest, &link_raw)?;
+            } else if etype == EntryType::Link {
+                let link_raw = ent
+                    .link_name()?
+                    .ok_or_else(|| anyhow!("{raw_path}: hardlink missing target"))?
+                    .to_string_lossy()
+                    .into_owned();
+                let _ = safe_join(Path::new("."), &link_raw)?;
+            }
+        }
+        if !etype.is_dir() && !matches!(etype, EntryType::Symlink | EntryType::Link) {
+            let sz = ent.size();
+            total = total.saturating_add(sz);
+            max_entry = max_entry.max(sz);
+            entry_count += 1;
+        }
+    }
+    Ok((total, max_entry, entry_count))
 }
 
 /// Fast O(entries) header scan of an uncompressed `.tar` using `Seek` (skips reading payloads).
@@ -132,29 +401,40 @@ pub fn scan_plain_tar(rvs: &mut ReverseVolSet) -> Result<Vec<TarEntryMeta>> {
     let mut next_group_start = 0u64;
 
     for ent in ar.entries_with_seek()? {
-        let ent = ent?;
+        let mut ent = ent?;
         let raw_path = ent.path()?.to_string_lossy().into_owned();
         let etype = ent.header().entry_type();
         let data_off = ent.raw_file_position();
-        let size = ent.header().size()?;
+        let size = ent.size();
         let padded_end = data_off + size.div_ceil(512) * 512;
         let header_off = next_group_start;
         next_group_start = padded_end;
 
-        if matches!(
-            etype,
-            EntryType::Symlink
-                | EntryType::Link
-                | EntryType::Fifo
-                | EntryType::Char
-                | EntryType::Block
-        ) || (etype.is_dir() && is_dot_root(&raw_path))
-        {
+        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
+            bail!(
+                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
+            );
+        }
+        check_pax_sparse(&mut ent, &raw_path)?;
+        if etype.is_gnu_sparse() {
+            bail!("{raw_path}: GNU sparse tar entries require forward extraction");
+        }
+        if matches!(etype, EntryType::Symlink | EntryType::Link) {
+            // Plain TAR reverse mode cannot safely defer arbitrary links if truncated mid-way;
+            // bail in scan_plain_tar so caller falls back to forward tar::extract.
+            bail!("{raw_path}: plain tar contains symlinks/hardlinks; requires forward extraction");
+        }
+        if etype.is_dir() && is_dot_root(&raw_path) {
             continue;
         }
+        let mode = ent
+            .header()
+            .mode()
+            .unwrap_or(if etype.is_dir() { 0o755 } else { 0o644 });
         out.push(TarEntryMeta {
             name: raw_path,
             is_dir: etype.is_dir(),
+            mode,
             header_global_off: header_off,
             data_global_off: data_off,
             size,
@@ -176,10 +456,24 @@ pub fn extract_reverse(
     verbose: bool,
 ) -> Result<Summary> {
     if completed == 0 {
+        let mut seen = std::collections::HashSet::new();
+        entries.reverse();
+        let mut dedup_err = None;
+        entries.retain(|e| match safe_join(out, &e.name) {
+            Ok(p) => seen.insert(p),
+            Err(err) => {
+                dedup_err.get_or_insert(err);
+                false
+            }
+        });
+        if let Some(err) = dedup_err {
+            return Err(err);
+        }
         entries.sort_by_key(|a| std::cmp::Reverse(a.header_global_off));
         for e in &entries {
             safe_join(out, &e.name)?;
         }
+        sync_dir(out);
         let j = Journal::ReverseTar {
             vol_paths: vol_paths.to_vec(),
             vol_sizes: vol_sizes.to_vec(),
@@ -199,61 +493,81 @@ pub fn extract_reverse(
         }
     }
 
-    let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let workers = rayon::current_num_threads().max(1);
+    let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
+    let total_entries = entries.len();
+    let mut done = completed;
 
-    for (idx, e) in entries.iter().enumerate().skip(completed) {
-        let dest = safe_join(out, &e.name)?;
-        if verbose {
-            eprintln!("\n  {}", e.name);
-        }
-        if e.is_dir {
-            fs::create_dir_all(&dest)?;
-            sum.dirs += 1;
-        } else {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            rvs.seek(SeekFrom::Start(e.data_global_off))?;
-            let file = create_output_file(&dest)?;
-            let mut sink = if e.size >= PIPE_THRESHOLD {
-                pipe.begin_file_sized(file, e.size)?;
-                OutSink::Pipelined(&mut pipe)
-            } else {
-                OutSink::Direct(BufWriter::with_capacity(
-                    (e.size as usize).clamp(4096, 256 * 1024),
-                    file,
-                ))
-            };
-            let mut rem = e.size;
-            while rem > 0 {
-                let want = scratch.len().min(rem as usize);
-                let n = rvs.read(&mut scratch[..want])?;
-                if n == 0 {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    while done < total_entries {
+        let batch_end = (done + workers).min(total_entries);
+        let batch_stats: Vec<(u64, u64, u64)> = (done..batch_end)
+            .into_par_iter()
+            .map(|idx| -> Result<(u64, u64, u64)> {
+                let e = &entries[idx];
+                let dest = safe_join(out, &e.name)?;
+                if verbose {
+                    eprintln!("\n  {}", e.name);
                 }
-                sink.write_all(&scratch[..n])?;
-                rem -= n as u64;
-            }
-            sink.finish()
-                .with_context(|| format!("{}: write failed", e.name))?;
-            sum.files += 1;
-            sum.bytes += e.size;
+                if e.is_dir {
+                    fs::create_dir_all(&dest)?;
+                    return Ok((0, 1, 0));
+                }
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut local_rvs = ReverseVolSet::open_readonly(vols_pb.clone(), vol_sizes)?;
+                local_rvs.seek(SeekFrom::Start(e.data_global_off))?;
+                let mut file = create_output_file(&dest)?;
+                if e.size > 0 {
+                    let _ = file.set_len(e.size);
+                }
+                let mut scratch = vec![0u8; SCRATCH_SIZE];
+                let mut rem = e.size;
+                while rem > 0 {
+                    let want = scratch.len().min(rem as usize);
+                    let n = local_rvs.read(&mut scratch[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                    }
+                    file.write_all(&scratch[..n])
+                        .with_context(|| format!("{}: write failed", e.name))?;
+                    rem -= n as u64;
+                }
+                file.sync_all()
+                    .with_context(|| format!("{}: sync failed", e.name))?;
+                apply_unix_mode(&dest, e.mode);
+                Ok((1, 0, e.size))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for (f, d, b) in batch_stats {
+            sum.files += f;
+            sum.dirs += d;
+            sum.bytes += b;
         }
 
-        pipe.flush_for_checkpoint()?;
+        sync_dir(out);
         let j = Journal::ReverseTar {
             vol_paths: vol_paths.to_vec(),
             vol_sizes: vol_sizes.to_vec(),
             entries: entries.clone(),
-            completed: idx + 1,
+            completed: batch_end,
         };
         journal::save(journal_path, &j)?;
-        rvs.truncate_to(e.header_global_off)?;
+        rvs.truncate_to(entries[batch_end - 1].header_global_off)?;
+        done = batch_end;
     }
 
-    pipe.finish_all()?;
     rvs.delete_all()?;
+    let mut dir_modes: Vec<(PathBuf, u32)> = entries
+        .iter()
+        .filter(|e| e.is_dir)
+        .filter_map(|e| safe_join(out, &e.name).ok().map(|p| (p, e.mode)))
+        .collect();
+    dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, mode) in dir_modes {
+        apply_unix_mode(&dir, mode);
+    }
     journal::remove_journal(journal_path);
     Ok(sum)
 }
@@ -376,6 +690,206 @@ mod tests {
         assert!(!tp.exists());
         assert!(!jp.exists());
         assert_eq!(fs::read(out.join("a.bin")).unwrap(), p1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relative_symlink_resolves_lexically_within_out_dir() {
+        let out = Path::new("out_root");
+        assert_eq!(
+            resolve_symlink_target(out, &out.join("bin/tool"), "../lib/a.bin").unwrap(),
+            PathBuf::from("../lib/a.bin")
+        );
+        assert_eq!(
+            resolve_symlink_target(out, &out.join("a/b/c"), "../../d/e").unwrap(),
+            PathBuf::from("../../d/e")
+        );
+        assert_eq!(
+            resolve_symlink_target(out, &out.join("d/up"), "..").unwrap(),
+            PathBuf::from("..")
+        );
+        assert!(resolve_symlink_target(out, &out.join("esc"), "d/up/..").is_err());
+        assert!(resolve_symlink_target(out, &out.join("bin/tool"), "../../etc/passwd").is_err());
+        assert!(resolve_symlink_target(out, &out.join("bin/tool"), "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn symlink_chain_escape_archive_is_rejected() {
+        let base = std::env::temp_dir().join(format!("rzr_sym_escape_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let tp = base.join("escape.tar");
+        {
+            let f = fs::File::create(&tp).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            b.append_link(&mut h1, "d/up", "..").unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o777);
+            b.append_link(&mut h2, "esc", "d/up/..").unwrap();
+
+            let payload = b"pwned";
+            let mut h3 = tar::Header::new_gnu();
+            h3.set_size(payload.len() as u64);
+            h3.set_mode(0o644);
+            h3.set_cksum();
+            b.append_data(&mut h3, "esc/PWNED", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        // Pre-flight rejects the chained non-leading '..' symlink before touching anything.
+        assert!(preflight_size(std::slice::from_ref(&tp)).is_err());
+
+        // Forward extract also rejects it and never writes PWNED outside output dir.
+        let out = base.join("escape");
+        fs::create_dir_all(&out).unwrap();
+        let sz = fs::metadata(&tp).unwrap().len();
+        let mut rdr = VolumeReader::new_keep(vec![tp], 64 << 10, sz, false);
+        assert!(extract(&mut rdr, TarCompression::None, &out, false).is_err());
+        assert!(!base.join("PWNED").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_entries_keep_latest_and_readonly_dir_and_no_setuid() {
+        let base = std::env::temp_dir().join(format!("rzr_tar_dup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let tp = base.join("dup.tar");
+        {
+            let f = fs::File::create(&tp).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut d = tar::Header::new_gnu();
+            d.set_entry_type(EntryType::Directory);
+            d.set_size(0);
+            d.set_mode(0o555);
+            d.set_cksum();
+            b.append_data(&mut d, "ro/", &b""[..]).unwrap();
+
+            let old = b"old-data";
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(old.len() as u64);
+            h1.set_mode(0o4755); // setuid bit must be stripped
+            h1.set_cksum();
+            b.append_data(&mut h1, "ro/file.txt", &old[..]).unwrap();
+
+            let new = b"new-data-v2";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(new.len() as u64);
+            h2.set_mode(0o4755);
+            h2.set_cksum();
+            b.append_data(&mut h2, "ro/file.txt", &new[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        let sz = fs::metadata(&tp).unwrap().len();
+        let vs = vec![sz];
+        let vp = vec![tp.to_string_lossy().into_owned()];
+        let out = base.join("out");
+        let jp = base.join("dup.journal");
+        fs::create_dir_all(&out).unwrap();
+
+        let mut rvs = ReverseVolSet::open(vec![tp], &vs).unwrap();
+        let entries = scan_plain_tar(&mut rvs).unwrap();
+        let sum = extract_reverse(&mut rvs, entries, 0, &jp, &vp, &vs, &out, false).unwrap();
+        assert_eq!(sum.files, 1);
+        assert_eq!(fs::read(out.join("ro/file.txt")).unwrap(), b"new-data-v2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmode = fs::metadata(out.join("ro/file.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(fmode & 0o7777, 0o755);
+            let dmode = fs::metadata(out.join("ro")).unwrap().permissions().mode();
+            assert_eq!(dmode & 0o777, 0o555);
+            let _ = fs::set_permissions(out.join("ro"), fs::Permissions::from_mode(0o755));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gnu_sparse_entry_bails_out_of_scan_plain_tar() {
+        let base = std::env::temp_dir().join(format!("rzr_tar_sparse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let tp = base.join("sparse.tar");
+        {
+            let f = fs::File::create(&tp).unwrap();
+            let mut b = tar::Builder::new(f);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::GNUSparse);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "vm.img", &b""[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        let sz = fs::metadata(&tp).unwrap().len();
+        let mut rvs = ReverseVolSet::open_readonly(vec![tp], &[sz]).unwrap();
+        assert!(scan_plain_tar(&mut rvs).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pax_gnu_sparse_rejected_in_preflight_and_extract() {
+        let base = std::env::temp_dir().join(format!("rzr_pax_sparse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let tp = base.join("pax_sparse.tar");
+        {
+            let f = fs::File::create(&tp).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let pax_rec = b"22 GNU.sparse.major=1\n";
+            let mut px = tar::Header::new_ustar();
+            px.set_entry_type(EntryType::XHeader);
+            px.set_size(pax_rec.len() as u64);
+            px.set_mode(0o644);
+            px.set_cksum();
+            b.append_data(&mut px, "PaxHeader/disk.img", &pax_rec[..])
+                .unwrap();
+
+            let mut fh = tar::Header::new_ustar();
+            fh.set_size(4);
+            fh.set_mode(0o644);
+            fh.set_cksum();
+            b.append_data(&mut fh, "GNUSparseFile.1/disk.img", &b"data"[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+
+        let err = preflight_size(std::slice::from_ref(&tp))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("GNU.sparse."), "unexpected: {err}");
+
+        let sz = fs::metadata(&tp).unwrap().len();
+        let mut rvs = ReverseVolSet::open_readonly(vec![tp.clone()], &[sz]).unwrap();
+        assert!(scan_plain_tar(&mut rvs).is_err());
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let mut rdr = VolumeReader::new_keep(vec![tp], 64 << 10, sz, false);
+        assert!(extract(&mut rdr, TarCompression::None, &out, false).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

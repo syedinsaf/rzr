@@ -71,7 +71,7 @@ jobs:
       - name: Check formatting & lints
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          cargo fmt --check
+          cargo fmt --all -- --check
           cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 
       - name: Run Unit Tests
@@ -168,3 +168,62 @@ jobs:
 
       - name: Build Binary (Release)
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+  # =========================
+  # GUI Check (rzr-gui)
+  # =========================
+  gui:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GUI Linux (x86_64)
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            fmt: true
+          - name: GUI Windows (x86_64)
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            fmt: false
+          - name: GUI macOS (ARM64)
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            fmt: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: gui-${{ matrix.target }}
+
+      - name: Install Linux GPUI dependencies
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libssl-dev
+
+      - name: Check formatting
+        if: matrix.fmt == true
+        run: cargo fmt --all -- --check
+
+      - name: Check lints
+        run: cargo clippy -p rzr-gui --all-targets --locked --target ${{ matrix.target }} -- -D warnings

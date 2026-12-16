@@ -1,0 +1,14 @@
+[package]
+name = "rzr-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Experimental GPU-accelerated GUI for RZR powered by GPUI"
+license = "Apache-2.0"
+
+[dependencies]
+crossbeam-channel = "0.5"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+mimalloc = "0.1"
+rzr = { path = "../.." }

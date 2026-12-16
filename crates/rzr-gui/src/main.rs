@@ -1,0 +1,1607 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+use crossbeam_channel::{Receiver, bounded};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, PathPromptOptions, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, relative, rgb, size,
+};
+use gpui_platform::application;
+use mimalloc::MiMalloc;
+use rzr::{
+    ExtractOptions, ProbeReport, ProgressEvent, Summary, fmt_bytes, probe_archive_with_options,
+};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
+const CHUNK_PRESETS: &[(&str, usize)] = &[
+    ("64 MiB", 64 << 20),
+    ("128 MiB", 128 << 20),
+    ("256 MiB", 256 << 20),
+    ("512 MiB", 512 << 20),
+];
+
+const RAM_PRESETS: &[(&str, Option<u64>)] = &[
+    ("Auto", None),
+    ("256 MiB", Some(256 << 20)),
+    ("512 MiB", Some(512 << 20)),
+    ("1 GiB", Some(1 << 30)),
+    ("2 GiB", Some(2 << 30)),
+];
+
+fn prefs_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    Some(base.join("rzr").join("gui.cfg"))
+}
+
+const DROP_HINT: &str =
+    "Drop any archive volume here (.zip, .z01, .part1.rar, .7z, .tar.zst) or click Browse";
+
+#[derive(Clone, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Probing,
+    Ready,
+    ConfirmDelete,
+    Extracting,
+    Done,
+    Error,
+}
+
+struct RzrApp {
+    focus_handle: FocusHandle,
+    password_focused: bool,
+    selected_archive: Option<PathBuf>,
+    probe: Option<ProbeReport>,
+    password: String,
+    pw_cursor: usize,
+    pw_anchor: Option<usize>,
+    show_password: bool,
+    chunk_idx: usize,
+    ram_idx: usize,
+    reverse: bool,
+    no_punch: bool,
+    keep: bool,
+    replace: bool,
+    allow_unrecoverable: bool,
+    stage: Stage,
+    status_text: String,
+    logs: Vec<String>,
+    read_bytes: u64,
+    total_bytes: u64,
+    freed_bytes: u64,
+    speed_bps: f64,
+    summary: Option<Summary>,
+    hover_hint: Option<&'static str>,
+}
+
+impl RzrApp {
+    fn save_prefs(&self) {
+        let Some(path) = prefs_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "chunk_idx={}\nram_idx={}\nreverse={}\nno_punch={}\nkeep={}\n",
+            self.chunk_idx, self.ram_idx, self.reverse, self.no_punch, self.keep,
+        );
+        let _ = fs::write(path, body);
+    }
+
+    fn new(initial_archive: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut chunk_idx = 0usize;
+        let mut ram_idx = 0usize;
+        let mut reverse = false;
+        let mut no_punch = false;
+        let mut keep = false;
+
+        if let Some(path) = prefs_path()
+            && let Ok(text) = fs::read_to_string(path)
+        {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "chunk_idx" => {
+                            if let Ok(i) = v.trim().parse::<usize>() {
+                                chunk_idx = i.min(CHUNK_PRESETS.len() - 1);
+                            }
+                        }
+                        "ram_idx" => {
+                            if let Ok(i) = v.trim().parse::<usize>() {
+                                ram_idx = i.min(RAM_PRESETS.len() - 1);
+                            }
+                        }
+                        "reverse" => reverse = v.trim() == "true",
+                        "no_punch" => no_punch = v.trim() == "true",
+                        "keep" => keep = v.trim() == "true",
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut app = Self {
+            focus_handle: cx.focus_handle(),
+            password_focused: false,
+            selected_archive: initial_archive.clone(),
+            probe: None,
+            password: String::new(),
+            pw_cursor: 0,
+            pw_anchor: None,
+            show_password: false,
+            chunk_idx,
+            ram_idx,
+            reverse,
+            no_punch,
+            keep,
+            replace: false,
+            allow_unrecoverable: false,
+            stage: Stage::Idle,
+            status_text: DROP_HINT.into(),
+            logs: Vec::new(),
+            read_bytes: 0,
+            total_bytes: 0,
+            freed_bytes: 0,
+            speed_bps: 0.0,
+            summary: None,
+            hover_hint: None,
+        };
+        if let Some(path) = initial_archive {
+            app.start_probe(path, cx);
+        }
+        app
+    }
+
+    fn set_hint(&mut self, hovered: bool, msg: &'static str, cx: &mut Context<Self>) {
+        if hovered {
+            self.hover_hint = Some(msg);
+        } else if self.hover_hint == Some(msg) {
+            self.hover_hint = None;
+        }
+        cx.notify();
+    }
+
+    fn push_log(&mut self, line: String) {
+        self.logs.push(line);
+        if self.logs.len() > 8 {
+            let excess = self.logs.len() - 8;
+            self.logs.drain(..excess);
+        }
+    }
+
+    fn pw_selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.pw_anchor?;
+        if anchor == self.pw_cursor {
+            None
+        } else {
+            Some((anchor.min(self.pw_cursor), anchor.max(self.pw_cursor)))
+        }
+    }
+
+    fn prev_char_boundary(&self, idx: usize) -> usize {
+        if idx == 0 {
+            return 0;
+        }
+        let mut i = idx.saturating_sub(1).min(self.password.len());
+        while i > 0 && !self.password.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_char_boundary(&self, idx: usize) -> usize {
+        if idx >= self.password.len() {
+            return self.password.len();
+        }
+        let mut i = idx + 1;
+        while i < self.password.len() && !self.password.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    }
+
+    fn pw_delete_selection(&mut self) -> bool {
+        if let Some((start, end)) = self.pw_selection() {
+            self.password.drain(start..end);
+            self.pw_cursor = start;
+            self.pw_anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pw_insert(&mut self, text: &str) {
+        self.pw_delete_selection();
+        let pos = self.pw_cursor.min(self.password.len());
+        self.password.insert_str(pos, text);
+        self.pw_cursor = pos + text.len();
+        self.pw_anchor = None;
+    }
+
+    fn pw_move(&mut self, next: usize, extend_sel: bool) {
+        if extend_sel {
+            if self.pw_anchor.is_none() {
+                self.pw_anchor = Some(self.pw_cursor);
+            }
+            self.pw_cursor = next;
+            if self.pw_anchor == Some(self.pw_cursor) {
+                self.pw_anchor = None;
+            }
+        } else {
+            self.pw_cursor = next;
+            self.pw_anchor = None;
+        }
+    }
+
+    fn pw_copy(&self, cx: &mut Context<Self>) {
+        let text = if let Some((start, end)) = self.pw_selection() {
+            self.password[start..end].to_string()
+        } else if !self.password.is_empty() {
+            self.password.clone()
+        } else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn pw_paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let clean = text.trim_end_matches(['\r', '\n']);
+            if !clean.is_empty() {
+                self.pw_insert(clean);
+            }
+        }
+    }
+
+    fn start_probe(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.stage == Stage::Extracting {
+            return;
+        }
+        self.selected_archive = Some(path.clone());
+        self.probe = None;
+        self.summary = None;
+        self.read_bytes = 0;
+        self.total_bytes = 0;
+        self.freed_bytes = 0;
+        self.speed_bps = 0.0;
+        self.stage = Stage::Probing;
+        self.status_text = format!("Inspecting {}...", path.display());
+        let pw = (!self.password.is_empty()).then(|| self.password.clone());
+        let keep = self.keep;
+        let replace = self.replace;
+        let headroom = CHUNK_PRESETS[self.chunk_idx].1 as u64;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    probe_archive_with_options(
+                        &path,
+                        pw.as_deref(),
+                        None,
+                        keep,
+                        false,
+                        replace,
+                        headroom,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(report) => {
+                        this.total_bytes = report.total_size;
+                        this.status_text = report.preflight_msg.clone();
+                        this.push_log(format!(
+                            "Detected {} ({}, {} volume(s))",
+                            report.family_label,
+                            fmt_bytes(report.total_size),
+                            report.vols.len()
+                        ));
+                        this.probe = Some(report);
+                        this.stage = Stage::Ready;
+                    }
+                    Err(e) => {
+                        let raw = format!("{e:#}");
+                        let msg = if raw.contains("not a recognised archive name") {
+                            "Not an archive — drop a .zip, .rar, .7z, or .tar file.".to_string()
+                        } else {
+                            format!("Pre-flight failed: {raw}")
+                        };
+                        this.status_text = msg.clone();
+                        this.push_log(msg);
+                        this.stage = Stage::Error;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_archive(&mut self, cx: &mut Context<Self>) {
+        if self.stage == Stage::Extracting {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select any archive volume".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.start_probe(first, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_extraction(&mut self, cx: &mut Context<Self>) {
+        let Some(ref probe) = self.probe else {
+            return;
+        };
+        let archive = probe.archive.clone();
+        let total = probe.total_size;
+        let opts = ExtractOptions {
+            archive,
+            chunk: CHUNK_PRESETS[self.chunk_idx].1,
+            ram_budget: RAM_PRESETS[self.ram_idx].1,
+            password: (!self.password.is_empty()).then(|| self.password.clone()),
+            verbose: false,
+            unrar: probe.resolved_unrar.clone(),
+            no_punch: self.no_punch,
+            reverse: false,
+            keep: self.keep,
+            allow_unrecoverable: self.allow_unrecoverable,
+            replace: self.replace,
+            ignore_space: false,
+            skip_preflight: false,
+            show_cli_progress: false,
+        };
+
+        let keep = self.keep;
+        self.stage = Stage::Extracting;
+        self.read_bytes = 0;
+        self.total_bytes = total;
+        self.freed_bytes = 0;
+        self.speed_bps = 0.0;
+        self.summary = None;
+        self.status_text = if keep {
+            "Extracting (keeping source archive)...".into()
+        } else {
+            "Extracting & freeing consumed archive blocks...".into()
+        };
+        self.push_log("Extraction started".into());
+        cx.notify();
+
+        let (tx, rx): (_, Receiver<ProgressEvent>) = bounded(128);
+        let (done_tx, done_rx) = bounded(1);
+        cx.background_spawn(async move {
+            let res = rzr::extract_with_progress(&opts, Some(tx));
+            let _ = done_tx.send(res);
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                while let Ok(ev) = rx.try_recv() {
+                    let _ = this.update(cx, |this, cx| {
+                        match ev {
+                            ProgressEvent::Progress {
+                                read_bytes,
+                                total_bytes,
+                                freed_bytes,
+                                speed_bps,
+                            } => {
+                                this.read_bytes = read_bytes;
+                                this.total_bytes = total_bytes.max(this.total_bytes);
+                                this.freed_bytes = freed_bytes;
+                                if speed_bps > 0.0 {
+                                    this.speed_bps = speed_bps;
+                                }
+                            }
+                            ProgressEvent::Log(line) => this.push_log(line),
+                        }
+                        cx.notify();
+                    });
+                }
+
+                if let Ok(res) = done_rx.try_recv() {
+                    while let Ok(ev) = rx.try_recv() {
+                        let _ = this.update(cx, |this, _| match ev {
+                            ProgressEvent::Progress {
+                                read_bytes,
+                                total_bytes,
+                                freed_bytes,
+                                speed_bps,
+                            } => {
+                                this.read_bytes = read_bytes;
+                                this.total_bytes = total_bytes.max(this.total_bytes);
+                                this.freed_bytes = freed_bytes;
+                                if speed_bps > 0.0 {
+                                    this.speed_bps = speed_bps;
+                                }
+                            }
+                            ProgressEvent::Log(line) => this.push_log(line),
+                        });
+                    }
+
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(sum) => {
+                                this.read_bytes = this.total_bytes;
+                                this.freed_bytes = if keep { 0 } else { this.total_bytes };
+                                this.stage = Stage::Done;
+                                let tail = if keep {
+                                    "Source archive kept."
+                                } else {
+                                    "Source archive deleted."
+                                };
+                                this.status_text =
+                                    if sum.files == 0 && sum.dirs == 0 && sum.bytes == 0 {
+                                        format!("Done! {tail}")
+                                    } else {
+                                        format!(
+                                            "Done: {} file(s), {} folder(s), {} written. {tail}",
+                                            sum.files,
+                                            sum.dirs,
+                                            fmt_bytes(sum.bytes)
+                                        )
+                                    };
+                                this.push_log(this.status_text.clone());
+                                this.summary = Some(sum);
+                            }
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                let lower = msg.to_ascii_lowercase();
+                                this.stage = Stage::Error;
+                                this.status_text = format!("Failed: {msg}");
+                                this.push_log(format!("Error: {msg}"));
+                                if lower.contains("password") || lower.contains("encrypted") {
+                                    this.password_focused = true;
+                                    if !this.password.is_empty() {
+                                        this.pw_anchor = Some(0);
+                                        this.pw_cursor = this.password.len();
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.password_focused || self.stage == Stage::Extracting {
+            return;
+        }
+        let ks = &ev.keystroke;
+        let cmd = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+
+        if cmd {
+            match ks.key.to_ascii_lowercase().as_str() {
+                "a" => {
+                    if !self.password.is_empty() {
+                        self.pw_anchor = Some(0);
+                        self.pw_cursor = self.password.len();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "c" => {
+                    self.pw_copy(cx);
+                    return;
+                }
+                "x" => {
+                    if self.pw_selection().is_some() {
+                        self.pw_copy(cx);
+                        self.pw_delete_selection();
+                    } else if !self.password.is_empty() {
+                        self.pw_copy(cx);
+                        self.password.clear();
+                        self.pw_cursor = 0;
+                        self.pw_anchor = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "v" => {
+                    self.pw_paste(cx);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match ks.key.as_str() {
+            "left" => {
+                if !shift && let Some((start, _)) = self.pw_selection() {
+                    self.pw_move(start, false);
+                } else {
+                    let next = self.prev_char_boundary(self.pw_cursor);
+                    self.pw_move(next, shift);
+                }
+                cx.notify();
+            }
+            "right" => {
+                if !shift && let Some((_, end)) = self.pw_selection() {
+                    self.pw_move(end, false);
+                } else {
+                    let next = self.next_char_boundary(self.pw_cursor);
+                    self.pw_move(next, shift);
+                }
+                cx.notify();
+            }
+            "home" => {
+                self.pw_move(0, shift);
+                cx.notify();
+            }
+            "end" => {
+                self.pw_move(self.password.len(), shift);
+                cx.notify();
+            }
+            "backspace" => {
+                if !self.pw_delete_selection() && self.pw_cursor > 0 {
+                    let prev = self.prev_char_boundary(self.pw_cursor);
+                    self.password.drain(prev..self.pw_cursor);
+                    self.pw_cursor = prev;
+                }
+                cx.notify();
+            }
+            "delete" => {
+                if !self.pw_delete_selection() && self.pw_cursor < self.password.len() {
+                    let next = self.next_char_boundary(self.pw_cursor);
+                    self.password.drain(self.pw_cursor..next);
+                }
+                cx.notify();
+            }
+            "enter" => {
+                self.password_focused = false;
+                self.pw_anchor = None;
+                if let Some(path) = self.selected_archive.clone() {
+                    self.start_probe(path, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            "escape" => {
+                if self.pw_anchor.is_some() {
+                    self.pw_anchor = None;
+                } else {
+                    self.password_focused = false;
+                }
+                cx.notify();
+            }
+            _ => {
+                if !cmd
+                    && !ks.modifiers.alt
+                    && let Some(ref ch) = ks.key_char
+                    && !ch.chars().any(char::is_control)
+                {
+                    self.pw_insert(ch);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn render_password_content(
+        &self,
+        accent: gpui::Rgba,
+        text_muted: gpui::Rgba,
+    ) -> gpui::AnyElement {
+        if self.password.is_empty() {
+            return div()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .when(self.password_focused, |d| {
+                    d.child(div().w(px(2.)).h(px(15.)).bg(accent))
+                })
+                .child(
+                    div()
+                        .text_color(text_muted)
+                        .child(if self.password_focused {
+                            "Type password... (Ctrl+V to paste, Enter to verify)"
+                        } else {
+                            "No password set (click to type or Paste)"
+                        }),
+                )
+                .into_any_element();
+        }
+
+        // Map byte offsets in `self.password` to char indices so masked `•` slices align cleanly.
+        let char_idx_of = |byte_idx: usize| -> usize {
+            self.password[..byte_idx.min(self.password.len())]
+                .chars()
+                .count()
+        };
+        let display_chars: Vec<char> = if self.show_password {
+            self.password.chars().collect()
+        } else {
+            vec!['•'; self.password.chars().count()]
+        };
+
+        if let Some((s_b, e_b)) = self.pw_selection() {
+            let s = char_idx_of(s_b);
+            let e = char_idx_of(e_b);
+            let before: String = display_chars[..s].iter().collect();
+            let selected: String = display_chars[s..e].iter().collect();
+            let after: String = display_chars[e..].iter().collect();
+
+            return div()
+                .flex()
+                .items_center()
+                .text_color(rgb(0xFFFFFF))
+                .when(!before.is_empty(), |d| d.child(before))
+                .child(
+                    div()
+                        .px_0p5()
+                        .rounded_xs()
+                        .bg(rgb(0x286C1D))
+                        .border_b_1()
+                        .border_color(accent)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(selected),
+                )
+                .when(!after.is_empty(), |d| d.child(after))
+                .into_any_element();
+        }
+
+        let cur = char_idx_of(self.pw_cursor);
+        let before: String = display_chars[..cur].iter().collect();
+        let after: String = display_chars[cur..].iter().collect();
+
+        div()
+            .flex()
+            .items_center()
+            .text_color(rgb(0xFFFFFF))
+            .when(!before.is_empty(), |d| d.child(before))
+            .when(self.password_focused, |d| {
+                d.child(div().w(px(2.)).h(px(15.)).bg(accent))
+            })
+            .when(!after.is_empty(), |d| d.child(after))
+            .into_any_element()
+    }
+}
+
+impl Focusable for RzrApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for RzrApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = rgb(0x44D62C); // Razer green
+        let bg_dark = rgb(0x0A0D10);
+        let card_bg = rgb(0x12161B);
+        let card_alt = rgb(0x171C23);
+        let border_col = rgb(0x242C36);
+        let text_main = rgb(0xF3F6F9);
+        let text_muted = rgb(0x8B98A8);
+        let warn_amber = rgb(0xF5A623);
+        let danger_red = rgb(0xEF4444);
+
+        let busy = self.stage == Stage::Extracting || self.stage == Stage::Probing;
+        let pct = if self.total_bytes > 0 {
+            (self.read_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let eta_text = if self.stage == Stage::Done {
+            "Complete".into()
+        } else if self.speed_bps > 1.0 && self.total_bytes > self.read_bytes {
+            let secs = ((self.total_bytes - self.read_bytes) as f64 / self.speed_bps) as u64;
+            format!("{}:{:02}", secs / 60, secs % 60)
+        } else {
+            "--:--".into()
+        };
+
+        let status_color = match self.stage {
+            Stage::Error => danger_red,
+            Stage::ConfirmDelete => warn_amber,
+            Stage::Done => accent,
+            _ => text_main,
+        };
+
+        let has_pw = !self.password.is_empty();
+        let has_sel = self.pw_selection().is_some();
+        let pw_char_count = self.password.chars().count();
+        let pw_bg = if self.password_focused || has_pw {
+            rgb(0x1B232C)
+        } else {
+            rgb(0x14181E)
+        };
+        let pw_border = if self.password_focused {
+            accent
+        } else if has_pw {
+            rgb(0x2F6B24)
+        } else {
+            border_col
+        };
+
+        let out_dir_for_open = self.probe.as_ref().map(|p| p.out_dir.clone());
+
+        div()
+            .id("rzr-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.password_focused || this.pw_anchor.is_some() {
+                        this.password_focused = false;
+                        this.pw_anchor = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if let Some(first) = paths.paths().first() {
+                    this.start_probe(first.clone(), cx);
+                }
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(bg_dark)
+            .text_color(text_main)
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(border_col)
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .line_height(px(24.))
+                                    .text_color(text_main)
+                                    .child("RZR"),
+                            )
+                            .child(
+                                div()
+                                    .id("repo-link")
+                                    .pb(px(1.))
+                                    .flex()
+                                    .items_end()
+                                    .gap_1()
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url("https://github.com/syedinsaf/rzr");
+                                    })
+                                    .child(div().text_color(text_muted).child("by"))
+                                    .child(
+                                        div()
+                                            .font_family("Georgia")
+                                            .italic()
+                                            .text_sm()
+                                            .line_height(px(16.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(accent)
+                                            .child("Syed Insaf"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(text_muted)
+                            .child("SIMD + RAM Streaming Extractor  ·  v0.9.0"),
+                    ),
+            )
+            // Drop Zone + Browse Bar
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(if self.probe.is_some() { accent } else { border_col })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(match &self.selected_archive {
+                                        Some(p) => p.display().to_string(),
+                                        None => "Drop any archive volume here (.zip, .z01, .part1.rar, .7z, .tar.zst)".into(),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(text_muted)
+                                    .child(match &self.probe {
+                                        Some(p) => format!(
+                                            "{}  |  {} volume(s)  |  {}  ->  {}",
+                                            p.family_label,
+                                            p.vols.len(),
+                                            fmt_bytes(p.total_size),
+                                            p.out_dir.display()
+                                        ),
+                                        None => "Auto-detects multi-volume sets and crash-recovery journals".into(),
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("browse-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(accent)
+                            .hover(|s| s.bg(rgb(0x5AE843)))
+                            .text_color(rgb(0x06080A))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                this.set_hint(
+                                    hovered,
+                                    "Pick any archive or split volume (.zip, .z01, .rar, .7z, .tar) to inspect.",
+                                    cx,
+                                );
+                            }))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.pick_archive(cx);
+                            }))
+                            .child("Browse"),
+                    ),
+            )
+            // Password & Options Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    // Password Row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("pw-box")
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(pw_bg)
+                                    .border_1()
+                                    .border_color(pw_border)
+                                    .text_sm()
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.password_focused = true;
+                                            if ev.click_count >= 2 && !this.password.is_empty() {
+                                                this.pw_anchor = Some(0);
+                                                this.pw_cursor = this.password.len();
+                                            } else {
+                                                this.pw_anchor = None;
+                                                this.pw_cursor = this.password.len();
+                                            }
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.render_password_content(accent, text_muted))
+                                    .when(has_pw, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_xs()
+                                                .bg(if has_sel {
+                                                    rgb(0x286C1D)
+                                                } else {
+                                                    rgb(0x162915)
+                                                })
+                                                .text_color(accent)
+                                                .child(if has_sel {
+                                                    "SELECTED".into()
+                                                } else {
+                                                    format!("{pw_char_count} ch")
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("pw-paste")
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(hovered, "Paste password from clipboard into the box.", cx);
+                                    }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.password_focused = true;
+                                            window.focus(&this.focus_handle, cx);
+                                            this.pw_paste(cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Paste"),
+                            )
+                            .when(has_pw, |d| {
+                                d.child(
+                                    div()
+                                        .id("pw-copy")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_sm()
+                                        .bg(card_alt)
+                                        .border_1()
+                                        .border_color(border_col)
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                            this.set_hint(hovered, "Copy selected password text (or all) to clipboard.", cx);
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pw_copy(cx);
+                                        }))
+                                        .child("Copy"),
+                                )
+                                .child(
+                                    div()
+                                        .id("pw-clear")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_sm()
+                                        .bg(card_alt)
+                                        .border_1()
+                                        .border_color(border_col)
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                            this.set_hint(hovered, "Clear the entered password.", cx);
+                                        }))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.stage != Stage::Extracting {
+                                                this.password.clear();
+                                                this.pw_cursor = 0;
+                                                this.pw_anchor = None;
+                                                this.password_focused = true;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("Clear"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("pw-eye")
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(hovered, "Toggle password visibility (Default: hidden).", cx);
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_password = !this.show_password;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.show_password { "Hide" } else { "Show" }),
+                            )
+                            .child(
+                                div()
+                                    .id("recheck-btn")
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "Re-run pre-flight checks (headers, password & disk space) without modifying files.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(path) = this.selected_archive.clone() {
+                                            this.start_probe(path, cx);
+                                        }
+                                    }))
+                                    .child("Verify"),
+                            ),
+                    )
+                    // Tuning & Mode Row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("chunk-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "Chunk size (Default: 64 MiB): reclaim & disk-headroom step. Lower on ultra-tight drives; raise for slow HDDs.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.chunk_idx =
+                                                (this.chunk_idx + 1) % CHUNK_PRESETS.len();
+                                            this.save_prefs();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("Chunk: {}", CHUNK_PRESETS[self.chunk_idx].0)),
+                            )
+                            .child(
+                                div()
+                                    .id("ram-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "RAM budget (Default: Auto, up to 512 MiB; drops to 16 MiB on low RAM). Controls async read/write buffers.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.ram_idx = (this.ram_idx + 1) % RAM_PRESETS.len();
+                                            this.save_prefs();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("RAM: {}", RAM_PRESETS[self.ram_idx].0)),
+                            )
+                            .child(
+                                div()
+                                    .id("keep-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(if self.keep { rgb(0x193818) } else { card_alt })
+                                    .border_1()
+                                    .border_color(if self.keep { accent } else { border_col })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "Keep Archive (Default: OFF — WARNING: source archive is deleted/freed as it unpacks). Turn ON to keep it intact.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.keep = !this.keep;
+                                            this.save_prefs();
+                                            if let Some(path) = this.selected_archive.clone() {
+                                                this.start_probe(path, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
+                                    .child(if self.keep {
+                                        "Keep Archive: ON"
+                                    } else {
+                                        "Keep Archive: OFF"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("replace-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(if self.replace { rgb(0x382A14) } else { card_alt })
+                                    .border_1()
+                                    .border_color(if self.replace { warn_amber } else { border_col })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "Replace (Default: OFF): refuses to overwrite non-empty output folders. Turn ON to allow overwriting existing files.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.replace = !this.replace;
+                                            if let Some(path) = this.selected_archive.clone() {
+                                                this.start_probe(path, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
+                                    .child(if self.replace {
+                                        "Replace: ON"
+                                    } else {
+                                        "Replace: OFF"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("unrec-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .bg(if self.allow_unrecoverable {
+                                        rgb(0x382A14)
+                                    } else {
+                                        card_alt
+                                    })
+                                    .border_1()
+                                    .border_color(if self.allow_unrecoverable {
+                                        warn_amber
+                                    } else {
+                                        border_col
+                                    })
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
+                                        this.set_hint(
+                                            hovered,
+                                            "Unrecoverable (Default: OFF): blocks destructive mode on non-resumable archives (.tar.gz, solid .7z, .rar, single-entry compressed/encrypted .zip). Turn ON or use Keep Archive: ON.",
+                                            cx,
+                                        );
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.stage != Stage::Extracting {
+                                            this.allow_unrecoverable = !this.allow_unrecoverable;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if self.allow_unrecoverable {
+                                        "Unrecoverable: ON"
+                                    } else {
+                                        "Unrecoverable: OFF"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if self.hover_hint.is_some() {
+                                text_main
+                            } else {
+                                text_muted
+                            })
+                            .child(
+                                self.hover_hint
+                                    .unwrap_or("Hover any button for defaults, tips, and warnings."),
+                            ),
+                    ),
+            )
+            // Progress & Telemetry Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(status_color)
+                                    .child(self.status_text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(accent)
+                                    .child(format!("{:.1}%", pct * 100.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(12.))
+                            .rounded_sm()
+                            .bg(rgb(0x1E252D))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(pct as f32))
+                                    .rounded_sm()
+                                    .bg(accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(text_muted)
+                            .child(format!(
+                                "Read: {} / {}",
+                                fmt_bytes(self.read_bytes),
+                                fmt_bytes(self.total_bytes)
+                            ))
+                            .child(format!("Freed: {}", fmt_bytes(self.freed_bytes)))
+                            .child(format!("Speed: {}/s", fmt_bytes(self.speed_bps as u64)))
+                            .child(format!("ETA: {eta_text}")),
+                    ),
+            )
+            // Log Console
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(72.))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(text_muted)
+                                    .child("Console"),
+                            )
+                            .child(
+                                div()
+                                    .id("clear-logs-btn")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_xs()
+                                    .text_color(if self.logs.is_empty() {
+                                        rgb(0x4F5B68)
+                                    } else {
+                                        text_main
+                                    })
+                                    .when(!self.logs.is_empty(), |d| {
+                                        d.cursor_pointer().hover(|s| s.border_color(accent))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logs.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("Clear Console"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(text_muted)
+                            .children(if self.logs.is_empty() {
+                                vec![div().child("Console cleared. Ready.").into_any_element()]
+                            } else {
+                                self.logs
+                                    .iter()
+                                    .map(|l| div().child(l.clone()).into_any_element())
+                                    .collect()
+                            }),
+                    ),
+            )
+            // Bottom Action Bar
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if self.keep { accent } else { warn_amber })
+                            .child(if self.keep {
+                                "Keep mode enabled: source archive will remain intact."
+                            } else {
+                                "Source archive is DESTROYED during extraction."
+                            }),
+                    )
+                    .child(match self.stage {
+                        Stage::Ready if self.keep => div()
+                            .id("keep-go-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(accent)
+                            .text_color(rgb(0x06080A))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_extraction(cx);
+                            }))
+                            .child("Extract (Keep Source)")
+                            .into_any_element(),
+                        Stage::Ready => div()
+                            .id("arm-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(warn_amber)
+                            .text_color(rgb(0x0A0D10))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stage = Stage::ConfirmDelete;
+                                this.status_text =
+                                    "Confirm: extraction will DELETE the source archive!".into();
+                                cx.notify();
+                            }))
+                            .child("Extract & Delete Source")
+                            .into_any_element(),
+                        Stage::ConfirmDelete => div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("cancel-confirm")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stage = Stage::Ready;
+                                        if let Some(ref p) = this.probe {
+                                            this.status_text = p.preflight_msg.clone();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-go")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(danger_red)
+                                    .text_color(text_main)
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_extraction(cx);
+                                    }))
+                                    .child("CONFIRM DELETE & EXTRACT"),
+                            )
+                            .into_any_element(),
+                        Stage::Done => div()
+                            .flex()
+                            .gap_2()
+                            .when_some(out_dir_for_open, |d, out| {
+                                d.child(
+                                    div()
+                                        .id("open-out")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(accent)
+                                        .text_color(rgb(0x06080A))
+                                        .text_sm()
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_with_system(&out);
+                                        })
+                                        .child("Open Output Folder"),
+                                )
+                            })
+                            .into_any_element(),
+                        Stage::Error if self.probe.is_some() => div()
+                            .id("retry-extract-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(warn_amber)
+                            .text_color(rgb(0x0A0D10))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_extraction(cx);
+                            }))
+                            .child("Retry Extraction")
+                            .into_any_element(),
+                        Stage::Error if self.selected_archive.is_some() => div()
+                            .id("retry-probe-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(accent)
+                            .text_color(rgb(0x06080A))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(path) = this.selected_archive.clone() {
+                                    this.start_probe(path, cx);
+                                }
+                            }))
+                            .child("Verify & Continue")
+                            .into_any_element(),
+                        _ if busy => div()
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(card_alt)
+                            .text_color(text_muted)
+                            .text_sm()
+                            .child("Running...")
+                            .into_any_element(),
+                        _ => div()
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(card_alt)
+                            .text_color(text_muted)
+                            .text_sm()
+                            .child("Select an Archive")
+                            .into_any_element(),
+                    }),
+            )
+            .also(|_| {
+                let _ = window;
+            })
+    }
+}
+
+trait Also: Sized {
+    fn also(self, f: impl FnOnce(&Self)) -> Self {
+        f(&self);
+        self
+    }
+}
+impl<T> Also for T {}
+
+fn main() {
+    let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(860.), px(660.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|cx| RzrApp::new(initial.clone(), cx)),
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

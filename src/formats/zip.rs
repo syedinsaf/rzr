@@ -10,15 +10,17 @@ use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::simd::xor_in_place;
 use crate::io::writer::{
     OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file,
-    open_resume_output_file, safe_join,
+    open_resume_output_file, safe_join, sync_dir,
 };
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
+use rayon::prelude::*;
 use sha1::Sha1;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const SIG_LOCAL: u32 = 0x0403_4b50;
@@ -118,6 +120,18 @@ struct CheckpointCtx<'a> {
     resumable: bool,
 }
 
+fn apply_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
 /// Extract forward from `rdr` into `out`, optionally resuming from a saved `ForwardResume`
 /// checkpoint and saving crash-recovery checkpoints before each chunk punch.
 #[allow(clippy::too_many_arguments)]
@@ -130,6 +144,7 @@ pub fn extract_forward(
     vol_paths: &[String],
     vol_sizes: &[u64],
     resume: Option<ForwardResume>,
+    unix_modes: Option<&HashMap<String, u32>>,
 ) -> Result<Summary> {
     let mut sum = Summary::default();
     let mut scratch = vec![0u8; SCRATCH_SIZE];
@@ -235,7 +250,7 @@ pub fn extract_forward(
                 bytes: sum.bytes,
                 cur_meta: None,
             };
-            let _ = journal::save(jp, &j);
+            journal::save(jp, &j)?;
         }
 
         let mut sig = [0u8; 4];
@@ -272,6 +287,14 @@ pub fn extract_forward(
             SIG_SPAN | SIG_SPAN_TEMP if first => {}
             SIG_CD | SIG_EOCD | SIG_EOCD64 | SIG_DIGSIG => {
                 pipe.finish_all()?;
+                if let Some(modes) = unix_modes {
+                    for (name, &mode) in modes {
+                        if let Ok(dest) = safe_join(out, name) {
+                            apply_unix_mode(&dest, mode);
+                        }
+                    }
+                }
+                sync_dir(out);
                 return Ok(sum);
             }
             other => {
@@ -477,6 +500,7 @@ fn meta_from_hdr(name: &str, h: &Hdr, vol_idx: u32, global_lh_offset: u64) -> Zi
         vol_idx,
         lh_offset: global_lh_offset,
         global_lh_offset,
+        unix_mode: None,
     }
 }
 
@@ -580,6 +604,7 @@ pub fn parse_central_directory(
                 cd[pos + o + 3],
             ])
         };
+        let version_made_by = u16at(4);
         let flags = u16at(8);
         let method = u16at(10);
         let time = u16at(12);
@@ -590,7 +615,14 @@ pub fn parse_central_directory(
         let elen = u16at(30) as usize;
         let clen = u16at(32) as usize;
         let disk_start16 = u16at(34);
+        let ext_attr = u32at(38);
         let lh_off32 = u32at(42);
+        let creator_os = version_made_by >> 8;
+        let unix_mode = if matches!(creator_os, 3 | 19) && (ext_attr >> 16) != 0 {
+            Some((ext_attr >> 16) & 0o777)
+        } else {
+            None
+        };
 
         let name_start = pos + 46;
         let extra_start = name_start + nlen;
@@ -630,6 +662,7 @@ pub fn parse_central_directory(
             vol_idx,
             lh_offset,
             global_lh_offset,
+            unix_mode,
         });
         pos = next;
     }
@@ -651,6 +684,19 @@ pub fn extract_reverse(
     verbose: bool,
 ) -> Result<Summary> {
     if completed == 0 {
+        let mut seen = std::collections::HashSet::new();
+        entries.reverse();
+        let mut dedup_err = None;
+        entries.retain(|e| match safe_join(out, &e.name) {
+            Ok(p) => seen.insert(p),
+            Err(err) => {
+                dedup_err.get_or_insert(err);
+                false
+            }
+        });
+        if let Some(err) = dedup_err {
+            return Err(err);
+        }
         entries.sort_by_key(|a| std::cmp::Reverse(a.global_lh_offset));
         // Validate every header before writing or truncating anything.
         for e in &entries {
@@ -658,6 +704,7 @@ pub fn extract_reverse(
             hdr.validate(&e.name, password)?;
             safe_join(out, &e.name)?;
         }
+        sync_dir(out);
         let j = Journal::ReverseZip {
             vol_paths: vol_paths.to_vec(),
             vol_sizes: vol_sizes.to_vec(),
@@ -677,84 +724,170 @@ pub fn extract_reverse(
         }
     }
 
-    let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let workers = rayon::current_num_threads().max(1);
+    let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
+    let total_entries = entries.len();
+    let mut done = completed;
+    const BATCH_BYTE_BUDGET: u64 = 64 << 20;
 
-    for (idx, e) in entries.iter().enumerate().skip(completed) {
-        let hdr = hdr_from_meta(e);
-        hdr.validate(&e.name, password)?;
-
-        let mut lfh = [0u8; 30];
-        rvs.seek(SeekFrom::Start(e.global_lh_offset))?;
-        rvs.read_exact(&mut lfh)?;
-        if lfh[0..4] != SIG_LOCAL.to_le_bytes() {
-            bail!(
-                "{}: invalid local header signature at offset {}",
-                e.name,
-                e.global_lh_offset
-            );
-        }
-        let lfh_nlen = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
-        let lfh_elen = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
-        let data_off = e.global_lh_offset + 30 + lfh_nlen + lfh_elen;
-
-        let is_dir = e.name.ends_with('/') || e.name.ends_with('\\');
-        let dest = safe_join(out, &e.name)?;
-        if verbose {
-            eprintln!("\n  {}", e.name);
+    while done < total_entries {
+        let mut batch_end = (done + workers).min(total_entries);
+        let mut batch_bytes: u64 = entries[done..batch_end].iter().map(|e| e.csize).sum();
+        while batch_end < total_entries
+            && batch_bytes < BATCH_BYTE_BUDGET
+            && (batch_end - done) < 512
+        {
+            batch_bytes = batch_bytes.saturating_add(entries[batch_end].csize);
+            batch_end += 1;
         }
 
-        rvs.seek(SeekFrom::Start(data_off))?;
-        if is_dir {
-            fs::create_dir_all(&dest)?;
-            let mut take = BufReader::with_capacity(64 * 1024, (&mut *rvs).take(hdr.csize));
-            let mut sink = OutSink::Discard;
-            let (crc, size) =
-                decode_entry_stream(&mut take, &hdr, password, &mut sink, &mut scratch)
-                    .with_context(|| e.name.clone())?;
-            sink.finish()?;
-            verify_entry_integrity(&hdr, &e.name, crc, size)?;
-            sum.dirs += 1;
-        } else {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let use_pipe = hdr.usize_ >= PIPE_THRESHOLD;
-            let file = create_output_file(&dest)?;
-            let mut sink = if use_pipe {
-                pipe.begin_file_sized(file, hdr.usize_)?;
-                OutSink::Pipelined(&mut pipe)
-            } else {
-                OutSink::Direct(BufWriter::with_capacity(
-                    (hdr.usize_ as usize).clamp(4096, 256 * 1024),
-                    file,
-                ))
-            };
-            let mut take = BufReader::with_capacity(1 << 20, (&mut *rvs).take(hdr.csize));
-            let (crc, size) =
-                decode_entry_stream(&mut take, &hdr, password, &mut sink, &mut scratch)
-                    .with_context(|| e.name.clone())?;
-            verify_entry_integrity(&hdr, &e.name, crc, size)?;
-            sink.finish()
-                .with_context(|| format!("{}: write failed", e.name))?;
-            sum.files += 1;
-            sum.bytes += size;
+        let batch_stats: Vec<(u64, u64, u64)> = (done..batch_end)
+            .into_par_iter()
+            .map_init(
+                || -> (
+                    Option<ReverseVolSet>,
+                    Vec<u8>,
+                    std::collections::HashSet<PathBuf>,
+                ) {
+                    (
+                        ReverseVolSet::open_readonly(vols_pb.clone(), vol_sizes).ok(),
+                        vec![0u8; SCRATCH_SIZE],
+                        std::collections::HashSet::new(),
+                    )
+                },
+                |(rvs_opt, scratch, seen_dirs), idx| -> Result<(u64, u64, u64)> {
+                    let local_rvs = match rvs_opt.as_mut() {
+                        Some(r) => r,
+                        None => {
+                            let r = ReverseVolSet::open_readonly(vols_pb.clone(), vol_sizes)?;
+                            rvs_opt.insert(r)
+                        }
+                    };
+                    let e = &entries[idx];
+                    let hdr = hdr_from_meta(e);
+                    hdr.validate(&e.name, password)?;
+
+                    let mut lfh = [0u8; 30];
+                    local_rvs.seek(SeekFrom::Start(e.global_lh_offset))?;
+                    local_rvs.read_exact(&mut lfh)?;
+                    if lfh[0..4] != SIG_LOCAL.to_le_bytes() {
+                        bail!(
+                            "{}: invalid local header signature at offset {}",
+                            e.name,
+                            e.global_lh_offset
+                        );
+                    }
+                    let lfh_nlen = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
+                    let lfh_elen = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
+                    let data_off = e.global_lh_offset + 30 + lfh_nlen + lfh_elen;
+
+                    let is_dir = e.name.ends_with('/') || e.name.ends_with('\\');
+                    let dest = safe_join(out, &e.name)?;
+                    if verbose {
+                        eprintln!("\n  {}", e.name);
+                    }
+
+                    local_rvs.seek(SeekFrom::Start(data_off))?;
+                    if is_dir {
+                        if seen_dirs.insert(dest.clone()) {
+                            fs::create_dir_all(&dest)?;
+                        }
+                        let mut take =
+                            BufReader::with_capacity(64 * 1024, (&mut *local_rvs).take(hdr.csize));
+                        let mut sink = OutSink::Discard;
+                        let (crc, size) =
+                            decode_entry_stream(&mut take, &hdr, password, &mut sink, scratch)
+                                .with_context(|| e.name.clone())?;
+                        sink.finish()?;
+                        verify_entry_integrity(&hdr, &e.name, crc, size)?;
+                        Ok((0, 1, 0))
+                    } else {
+                        if let Some(parent) = dest.parent()
+                            && seen_dirs.insert(parent.to_path_buf())
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let mut file = create_output_file(&dest)?;
+                        if hdr.method == 0 && !hdr.encrypted() {
+                            if hdr.usize_ > 0 {
+                                let _ = file.set_len(hdr.usize_);
+                            }
+                            let mut hasher = crc32fast::Hasher::new();
+                            let mut rem = hdr.csize;
+                            while rem > 0 {
+                                let want = scratch.len().min(rem as usize);
+                                let n = local_rvs.read(&mut scratch[..want])?;
+                                if n == 0 {
+                                    bail!("{}: unexpected EOF", e.name);
+                                }
+                                hasher.update(&scratch[..n]);
+                                file.write_all(&scratch[..n])
+                                    .with_context(|| format!("{}: write failed", e.name))?;
+                                rem -= n as u64;
+                            }
+                            verify_entry_integrity(&hdr, &e.name, hasher.finalize(), hdr.csize)?;
+                            file.sync_all()
+                                .with_context(|| format!("{}: sync failed", e.name))?;
+                            if let Some(mode) = e.unix_mode {
+                                apply_unix_mode(&dest, mode);
+                            }
+                            Ok((1, 0, hdr.csize))
+                        } else {
+                            let mut sink = OutSink::Direct(BufWriter::with_capacity(
+                                (hdr.usize_ as usize).clamp(4096, 1024 * 1024),
+                                file,
+                            ));
+                            let mut take = BufReader::with_capacity(
+                                (hdr.csize as usize).clamp(4096, 1 << 20),
+                                (&mut *local_rvs).take(hdr.csize),
+                            );
+                            let (crc, size) =
+                                decode_entry_stream(&mut take, &hdr, password, &mut sink, scratch)
+                                    .with_context(|| e.name.clone())?;
+                            verify_entry_integrity(&hdr, &e.name, crc, size)?;
+                            sink.finish()
+                                .with_context(|| format!("{}: write failed", e.name))?;
+                            if let Some(mode) = e.unix_mode {
+                                apply_unix_mode(&dest, mode);
+                            }
+                            Ok((1, 0, size))
+                        }
+                    }
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        for (f, d, b) in batch_stats {
+            sum.files += f;
+            sum.dirs += d;
+            sum.bytes += b;
         }
 
-        // Flush buffered writes and persist completed checkpoint BEFORE shrinking the archive.
-        pipe.flush_for_checkpoint()?;
+        sync_dir(out);
         let j = Journal::ReverseZip {
             vol_paths: vol_paths.to_vec(),
             vol_sizes: vol_sizes.to_vec(),
             entries: entries.clone(),
-            completed: idx + 1,
+            completed: batch_end,
         };
         journal::save(journal_path, &j)?;
-        rvs.truncate_to(e.global_lh_offset)?;
+        rvs.truncate_to(entries[batch_end - 1].global_lh_offset)?;
+        done = batch_end;
     }
 
-    pipe.finish_all()?;
     rvs.delete_all()?;
+    let mut dir_modes: Vec<(PathBuf, u32)> = entries
+        .iter()
+        .filter(|e| e.name.ends_with('/') || e.name.ends_with('\\'))
+        .filter_map(|e| {
+            let m = e.unix_mode?;
+            safe_join(out, &e.name).ok().map(|p| (p, m))
+        })
+        .collect();
+    dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, mode) in dir_modes {
+        apply_unix_mode(&dir, mode);
+    }
     journal::remove_journal(journal_path);
     Ok(sum)
 }
@@ -840,10 +973,20 @@ fn read_data_forward(
         .with_context(|| name.to_string())?
     } else {
         // Compressed / encrypted entries cannot resume mid-stream if punched mid-entry.
-        if let Some(c) = ck.as_mut()
-            && rdr.global_pos() - entry_global_start >= 64 << 10
-        {
+        // Mark the journal non-resumable BEFORE any chunk inside this entry can be punched.
+        if let Some(c) = ck.as_mut() {
             c.resumable = false;
+            let j = Journal::DestructiveStarted {
+                vol_paths: c.vol_paths.to_vec(),
+                vol_sizes: c.vol_sizes.to_vec(),
+                reason: format!("compressed/encrypted entry '{}'", meta.name),
+            };
+            if rdr.untouched() {
+                let jp = c.path.to_path_buf();
+                rdr.set_on_first_reclaim(move || journal::save(&jp, &j).map_err(io::Error::other));
+            } else {
+                journal::save(c.path, &j)?;
+            }
         }
         if let Some(aes_info) = h.aes {
             let mut take = (&mut *rdr).take(h.csize);
@@ -1429,6 +1572,35 @@ pub fn preflight(vols: &[PathBuf], split_z: bool) -> Result<()> {
     Ok(())
 }
 
+/// Validate ZIP structure and return `(total_uncompressed, max_entry_uncompressed, entry_count)`.
+pub fn preflight_with_size(vols: &[PathBuf], split_z: bool) -> Result<(u64, u64, usize)> {
+    if let Some(first) = vols.first()
+        && let Ok(mut f) = File::open(first)
+    {
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && magic == [0, 0, 0, 0] {
+            bail!(
+                "{}: archive header is zeroed (previously punched or corrupt); cannot extract",
+                first.display()
+            );
+        }
+    }
+    preflight(vols, split_z)?;
+    let vol_sizes: Vec<u64> = vols
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut rvs = ReverseVolSet::open_readonly(vols.to_vec(), &vol_sizes)?;
+    let entries = parse_central_directory(&mut rvs, split_z)?;
+    let mut total = 0u64;
+    let mut max_entry = 0u64;
+    for e in &entries {
+        total = total.saturating_add(e.usize_);
+        max_entry = max_entry.max(e.usize_);
+    }
+    Ok((total, max_entry, entries.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,6 +1849,197 @@ mod tests {
         assert!(!zp.exists());
         assert!(!jp.exists());
         assert_eq!(fs::read(out.join("one.bin")).unwrap(), p1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unix_mode_parsed_from_central_directory_and_applied() {
+        let base = std::env::temp_dir().join(format!("rzr_zip_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let zp = base.join("exec.zip");
+        let name = b"run.sh";
+        let payload = b"#!/bin/sh\necho hi\n";
+        let crc = crc32fast::hash(payload);
+
+        // Build minimal Stored ZIP with Unix version_made_by (3 << 8 | 20) and mode 0o100755.
+        let mut buf = Vec::new();
+        // Local file header (30 + name)
+        buf.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(payload);
+
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&SIG_CD.to_le_bytes());
+        buf.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // Unix
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(0o100755u32 << 16).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(name);
+        let cd_size = (buf.len() as u32) - cd_off;
+
+        buf.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(&zp, &buf).unwrap();
+
+        let sz = buf.len() as u64;
+        let mut rvs = ReverseVolSet::open_readonly(vec![zp.clone()], &[sz]).unwrap();
+        let entries = parse_central_directory(&mut rvs, false).unwrap();
+        assert_eq!(entries[0].unix_mode, Some(0o755));
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let jp = base.join("exec.journal");
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let mut rvs_rw = ReverseVolSet::open(vec![zp], &[sz]).unwrap();
+        extract_reverse(&mut rvs_rw, entries, 0, &jp, &vp, &[sz], &out, None, false).unwrap();
+        assert_eq!(fs::read(out.join("run.sh")).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(out.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_first_reclaim_hook_aborts_before_modifying_archive() {
+        let base = std::env::temp_dir().join(format!("rzr_hook_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let p = base.join("src.bin");
+        let original = vec![0xABu8; 128 * 1024];
+        fs::write(&p, &original).unwrap();
+
+        let mut rdr = VolumeReader::new(
+            vec![p.clone()],
+            64 * 1024,
+            false,
+            original.len() as u64,
+            false,
+        );
+        rdr.set_on_first_reclaim(|| Err(io::Error::other("simulated disk full")));
+
+        let mut sink = Vec::new();
+        let err = io::copy(&mut rdr, &mut sink).unwrap_err();
+        assert!(err.to_string().contains("simulated disk full"));
+        assert!(rdr.untouched());
+        assert_eq!(fs::read(&p).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverse_zip_duplicate_entry_keeps_latest_and_strips_setuid() {
+        let base = std::env::temp_dir().join(format!("rzr_zip_dup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let zp = base.join("dup.zip");
+        let old = b"old";
+        let new = b"latest-v2";
+
+        let mut buf = Vec::new();
+        let mut cd_records = Vec::new();
+        for (name, payload) in [(&b"d/cfg"[..], &old[..]), (&b"d/./cfg"[..], &new[..])] {
+            let lh_off = buf.len() as u32;
+            let crc = crc32fast::hash(payload);
+            buf.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(payload);
+
+            cd_records.extend_from_slice(&SIG_CD.to_le_bytes());
+            cd_records.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+            cd_records.extend_from_slice(&20u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&crc.to_le_bytes());
+            cd_records.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd_records.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd_records.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&0u16.to_le_bytes());
+            cd_records.extend_from_slice(&(0o104755u32 << 16).to_le_bytes()); // setuid
+            cd_records.extend_from_slice(&lh_off.to_le_bytes());
+            cd_records.extend_from_slice(name);
+        }
+
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&cd_records);
+        let cd_size = cd_records.len() as u32;
+        buf.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(&zp, &buf).unwrap();
+
+        let sz = buf.len() as u64;
+        let mut rvs = ReverseVolSet::open(vec![zp.clone()], &[sz]).unwrap();
+        let entries = parse_central_directory(&mut rvs, false).unwrap();
+        assert_eq!(entries[0].unix_mode, Some(0o755));
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let jp = base.join("dup.journal");
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let sum =
+            extract_reverse(&mut rvs, entries, 0, &jp, &vp, &[sz], &out, None, false).unwrap();
+        assert_eq!(sum.files, 1);
+        assert_eq!(fs::read(out.join("d/cfg")).unwrap(), new);
 
         let _ = fs::remove_dir_all(&base);
     }

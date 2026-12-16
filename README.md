@@ -1,9 +1,58 @@
-# RZR (`rzr`)
+<h1 align="center">RZR (<code>rzr</code>)</h1>
 
-Extract huge **ZIP**, **RAR**, **7z**, and **TAR** archives on a nearly-full disk by freeing each part of the archive as soon as it has been extracted—so you need roughly `archive size + one chunk` of free space instead of `2 × archive size`.
+<p align="center">
+  SIMD + adaptive RAM-streaming archive extractor that frees consumed archive blocks as it unpacks —<br>
+  so a 180 GiB archive that unpacks to 200 GiB needs ~200 GiB of free space instead of 380 GiB.
+</p>
 
-> **Warning: the source archive is destroyed as it is extracted.**  
-> Keep a backup if it is your only copy. When interrupted in a resumable mode, a crash-recovery journal (`..<name>.rzr.journal`) is saved so you can re-run the same command to continue.
+<p align="center">
+  <a href="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml"><img src="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 licensed" /></a>
+  <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-blue.svg" alt="Windows, Linux, and macOS" />
+</p>
+
+---
+
+> [!WARNING]
+> **By default, the source archive is DESTROYED as it is extracted.**  
+> Keep a backup if it is your only copy, or pass `-k` / `--keep` (or toggle **Keep Archive: ON** in `rzr-gui`) for non-destructive extraction.  
+> When interrupted in a resumable mode, a CRC32-protected crash-recovery journal (`..<name>.rzr.journal`) is saved so you can re-run to continue.
+
+## Why RZR?
+
+Traditional extractors (`unzip`, `7z`, WinRAR) require enough free space for **both** the archive and the extracted files at the same time. RZR reclaims space continuously while streaming:
+
+- **O(1) hole punching (automatic when supported):** Frees consumed chunks in place without shifting data:
+  - **Windows (NTFS / ReFS):** `FSCTL_SET_SPARSE` + `FSCTL_SET_ZERO_DATA` + `FILE_FLAG_SEQUENTIAL_SCAN`
+  - **Linux (ext4 / Btrfs / XFS / F2FS / tmpfs):** `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` + `posix_fadvise(DONTNEED)`
+  - **macOS (APFS):** `fcntl(F_PUNCHHOLE)` + `F_RDAHEAD`
+- **O(1) reverse tail truncation (default for multi-entry ZIP, plain `.tar`, and multi-block `.7z`, and automatic fallback on FAT32 / exFAT or `--reverse`):** Extracts entries/blocks in parallel batches (`rayon`) from the end backward, `sync_all()`s extracted files to disk, updates an atomic CRC32 crash-recovery journal, and shrinks the archive with `set_len()`.
+- **Shift-and-truncate fallback:** Used automatically when neither hole punching nor reverse truncation applies.
+- **SIMD & adaptive RAM streaming:** Runtime AVX-512 / AVX2 non-temporal copies, 8-block pipelined AES-NI CTR decryption, `zlib-rs` SIMD deflate, `crc32fast`, `mimalloc`, and an auto-sized async read-ahead / write-behind ring (`--ram-budget`, scaling down to 16 MiB SSD streaming when free RAM is tight).
+
+Whole volumes are deleted as soon as they are exhausted; the final volume is deleted only after extraction and integrity checks succeed.
+
+## Benchmarks
+
+Measured on Windows 11 (Build 26300, NTFS), AMD Ryzen 9 9950X3D (16C/32T), 64 GiB RAM, Crucial T500 4TB NVMe SSD (`CT4000T500SSD3`), with `sync_all()` and `sync_dir()` enabled:
+
+- **Methodology:** Warm OS page cache, fresh archive copy per run, 2 timed runs averaged per workload (`rzr -y`)
+- **Payload:** Mixed-entropy data (50% random + 50% repeating pattern), 8 × 192 MiB files (1.5 GiB) for large-file tests; 2,000 × 128 KiB files (250 MiB) for small-file tests; 4 × 192 MiB files (768 MiB) for AES-256 ZIP
+
+| Workload | Time (`rzr 0.9.0`) | Throughput |
+|---|---|---|
+| **Deflate ZIP (1.5 GiB)** | **0.577 s** | 2,663.7 MiB/s |
+| **Stored ZIP (1.5 GiB)** | **0.734 s** | 2,093.5 MiB/s |
+| **2,000 Small Files (250 MiB)** | **0.766 s** | 326.4 MiB/s |
+| **AES-256 ZIP (768 MiB)** | **0.405 s** | 1,897.7 MiB/s |
+| **Plain TAR (1.5 GiB)** | **0.566 s** | 2,712.0 MiB/s |
+| **TAR.GZ (1.5 GiB)** | **1.332 s** | 1,152.9 MiB/s |
+| **Multi-block 7z (1.5 GiB)** | **0.560 s** | 2,744.3 MiB/s |
+
+On sustained **56 GiB** (~60.1 GB, 8 × 7 GiB) archives exceeding RAM page cache on `D:\`:
+- **Deflate ZIP (56 GiB):** `45.44 s` (`1,261.9 MiB/s`)
+- **Stored ZIP (56 GiB):** `52.29 s` (`1,096.5 MiB/s`)
+- **Plain TAR (56 GiB):** `50.40 s` (`1,137.7 MiB/s`)
 
 ## Supported Formats
 
@@ -14,30 +63,30 @@ Extract huge **ZIP**, **RAR**, **7z**, and **TAR** archives on a nearly-full dis
 | **TAR** | `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.tar.xz`/`.txz`, `.tar.lzma`/`.tlz`, `.tar.zst`/`.tzst`, plus `.tar*.001` splits | Uncompressed and single-stream compressed tarballs |
 | **RAR** | `.rar`, `.part1.rar`, `.r00`, `.rar.001` | Extracted via the external `unrar` / WinRAR `UnRAR.exe` CLI |
 
-## Performance & Space Reclamation
+## Desktop GUI (`rzr-gui`)
 
-- **SIMD-accelerated hot paths:** Runtime AVX-512 / AVX2 non-temporal streaming copies, 8-block pipelined AES-NI CTR decryption, `zlib-rs` SIMD deflate, `crc32fast` PCLMULQDQ/AVX2 CRC32, and `mimalloc`.
-- **Adaptive RAM streaming (with low-RAM SSD fallback):** Automatically queries available physical RAM to size the async read-ahead and write-behind rings (up to 512 MiB by default, or set `--ram-budget`), shrinking cleanly when free RAM is tight so SSD streaming stays fast without swap lag.
-- **O(1) hole punching (default when supported):**
-  - **Linux:** `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` + `posix_fadvise(DONTNEED)`, plus `FALLOC_FL_KEEP_SIZE` output extent preallocation
-  - **Windows (NTFS / ReFS):** `FSCTL_SET_SPARSE` + `FSCTL_SET_ZERO_DATA` + `FILE_FLAG_SEQUENTIAL_SCAN`
-  - **macOS (APFS):** `fcntl(F_PUNCHHOLE)` + `F_RDAHEAD`
-- **O(1) reverse tail truncation (`--reverse`, or auto-selected when hole punching is unavailable):**  
-  For ZIP, plain `.tar`, and multi-block `.7z` archives (for example on FAT32/exFAT or with `--no-punch`), entries/blocks are extracted from the end backward and the archive is shrunk with `set_len()`, backed by an atomic CRC-checked crash-recovery journal.
-- **Shift-and-truncate fallback:** Used automatically when neither hole punching nor reverse truncation applies.
+RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powered by [GPUI](https://www.gpui.dev/):
 
-Whole volumes are deleted as soon as they are exhausted; the final volume is deleted only after extraction succeeds.
+- Drag-and-drop or browse any archive/split volume
+- Live progress, freed-bytes, speed, ETA, and console log
+- Password field with copy/paste/selection/show-hide + **Verify** pre-flight button
+- **Chunk**, **RAM**, and **Keep Archive** controls with persisted settings and hover hints
 
 ## Build
 
 Requires Rust (`rust-version = 1.100`, edition 2024):
 
 ```sh
-cargo build --release
+# CLI only
+cargo lite
 # binary: target/release/rzr (rzr.exe on Windows)
+
+# CLI + Desktop GUI
+cargo full
+# binaries: target/release/rzr and target/release/rzr-gui (.exe on Windows)
 ```
 
-For `.rar` archives, install `unrar` or WinRAR (`sudo pacman -S unrar`, `sudo apt install unrar`, or `winget install RARLab.WinRAR` on Windows; `UnRAR.exe` is auto-detected from `PATH`, the executable directory, `./unrar.exe`, or standard WinRAR install folders, or you can pass `--unrar PATH`).
+For `.rar` archives, install `unrar` or WinRAR (`rzr --install-unrar`, `sudo pacman -S unrar`, `sudo apt install unrar`, or `winget install RARLab.WinRAR` on Windows; `UnRAR.exe` is auto-detected from `PATH`, the executable directory, `./unrar.exe`, `%LOCALAPPDATA%\rzr\unrar`, or standard WinRAR install folders, or you can pass `--unrar PATH`).
 
 ## Usage
 
@@ -49,6 +98,7 @@ rzr game.part1.rar              # rar / multi-volume rar (via unrar)
 rzr archive.7z.001              # split 7z
 rzr backup.tar.zst              # compressed tar
 rzr --reverse big.zip           # O(1) tail truncation + journal
+rzr -k game.zip                 # non-destructive extraction (keep source archive)
 rzr -n game.zip                 # dry run: list volumes, run pre-flight checks, change nothing
 ```
 
@@ -65,10 +115,15 @@ Output is written next to the archive in a folder named after it (`game.zip` →
 - `--unrar <PATH>`: Path to `unrar` executable (auto-detected from `PATH` / WinRAR `UnRAR.exe` / `./unrar.exe`, or override manually)
 - `--no-punch`: Disable hole punching (uses O(1) reverse truncation when possible, otherwise shift-and-truncate)
 - `--reverse`: Prefer O(1) reverse tail truncation + entry-level crash-recovery journal (ZIP, plain TAR, multi-block 7z)
+- `-k, --keep`: Keep the source archive intact instead of deleting/freeing consumed blocks
+- `--allow-unrecoverable`: Allow destructive extraction on non-resumable archives (compressed TAR, single-file/link/sparse plain TAR, solid 7z, RAR, single-entry compressed/encrypted ZIP)
+- `--replace`: Overwrite existing files if the destination folder is not empty
+- `--ignore-space`: Skip the pre-flight free disk space check (ZIP, 7z, plain TAR, RAR)
+- `--install-unrar`: Install `unrar` via your package manager (or fall back to RARLab's standalone `UnRAR.exe` on Windows) and exit
 
 ## Safety
 
-- **Pre-flight validation:** Verifies ZIP directory/volume layout, 7z headers/password, and `unrar` availability before prompting or freeing any archive bytes.
+- **Pre-flight validation & capacity check:** Verifies ZIP Central Directory/volume layout, 7z headers/password, plain TAR headers, `unrar` availability/listing, non-empty output-folder overwrite protection (`--replace` required), and available disk space (`free + reclaimable >= extracted + max(chunk, largest_entry_or_block)`) before prompting or freeing any archive bytes.
 - **Path-traversal protection:** Refuses `../` and absolute entry paths.
 - **Integrity checks:** Verifies CRC32 / WinZip AE-2 HMAC and uncompressed sizes before deleting the final volume.
 - **Crash recovery:** Saves atomic CRC32-protected journals for resumable ZIP, plain TAR, and multi-block 7z extractions.

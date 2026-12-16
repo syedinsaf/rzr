@@ -8,10 +8,11 @@
 //!   `VolumeReader` into `unrar x -si -op<out>`, giving O(1) mid-file hole punching and seamless
 //!   `.rar.001` reassembly.
 
-use crate::fmt_bytes;
 use crate::formats::names::Style;
 use crate::io::reader::VolumeReader;
+use crate::{ProgressEvent, fmt_bytes};
 use anyhow::{Context, Result, bail};
+use crossbeam_channel::Sender;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -90,6 +91,88 @@ fn spawn_unrar(cmd: &mut Command, unrar: &Path) -> Result<Child> {
     })
 }
 
+pub fn parse_unrar_lt_size(output: &str) -> u64 {
+    let mut total = 0u64;
+    let mut is_file = false;
+    let mut split_before = false;
+    let mut cur_size: Option<u64> = None;
+
+    let flush = |is_file: &mut bool,
+                 split_before: &mut bool,
+                 cur_size: &mut Option<u64>,
+                 total: &mut u64| {
+        if *is_file
+            && !*split_before
+            && let Some(sz) = *cur_size
+        {
+            *total = total.saturating_add(sz);
+        }
+        *is_file = false;
+        *split_before = false;
+        *cur_size = None;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            flush(&mut is_file, &mut split_before, &mut cur_size, &mut total);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Type:") {
+            is_file = rest.trim().eq_ignore_ascii_case("File");
+        } else if let Some(rest) = line.strip_prefix("Size:") {
+            if let Ok(sz) = rest.trim().parse::<u64>() {
+                cur_size = Some(sz);
+            }
+        } else if let Some(rest) = line.strip_prefix("Flags:")
+            && rest.to_ascii_lowercase().contains("split before")
+        {
+            split_before = true;
+        }
+    }
+    flush(&mut is_file, &mut split_before, &mut cur_size, &mut total);
+    total
+}
+
+/// Inspect a `.rar` / `.part1.rar` / `.r00` archive with `unrar lt` to get total uncompressed size.
+/// Returns `Ok(None)` for raw-split `.rar.001` streams where `unrar` cannot seek directly.
+pub fn preflight_size(
+    unrar: &Path,
+    style: Style,
+    main: &Path,
+    password: Option<&str>,
+) -> Result<Option<u64>> {
+    if style == Style::RarNum {
+        return Ok(None);
+    }
+    let mut cmd = Command::new(unrar);
+    cmd.arg("lt");
+    match password {
+        Some(p) => cmd.arg(format!("-p{p}")),
+        None => cmd.arg("-p-"),
+    };
+    cmd.arg(main).stdin(Stdio::null());
+    let out = cmd.output().with_context(|| {
+        format!(
+            "could not start '{}'\n(install unrar, or point to it with --unrar PATH)",
+            unrar.display()
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Incorrect password") || stdout.contains("Incorrect password") {
+        bail!("incorrect password");
+    }
+    if !out.status.success() {
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("unrar pre-flight listing failed ({})", out.status);
+        }
+        bail!("unrar pre-flight listing failed: {msg}");
+    }
+    Ok(Some(parse_unrar_lt_size(&stdout)))
+}
+
 pub struct RarOpts<'a> {
     pub unrar: &'a Path,
     pub style: Style,
@@ -98,9 +181,11 @@ pub struct RarOpts<'a> {
     pub out: &'a Path,
     pub chunk: usize,
     pub allow_punch: bool,
+    pub keep: bool,
     pub total_size: u64,
     pub password: Option<&'a str>,
     pub verbose: bool,
+    pub progress_tx: Option<&'a Sender<ProgressEvent>>,
 }
 
 pub fn run(opts: RarOpts<'_>) -> Result<()> {
@@ -137,12 +222,19 @@ fn run_streamed(opts: &RarOpts<'_>) -> Result<()> {
     let saw_err_feed = Arc::clone(&saw_error);
     let vols_owned = opts.vols.to_vec();
     let chunk = opts.chunk;
-    let allow_punch = opts.allow_punch;
+    let allow_punch = opts.allow_punch && !opts.keep;
+    let keep = opts.keep;
     let total_size = opts.total_size;
     let has_pw = opts.password.is_some();
 
+    let progress_tx = opts.progress_tx.cloned();
     let feeder = thread::spawn(move || -> io::Result<VolumeReader> {
-        let mut rdr = VolumeReader::new(vols_owned, chunk, allow_punch, total_size, true);
+        let mut rdr = if keep {
+            VolumeReader::new_keep(vols_owned, chunk, total_size, true)
+        } else {
+            VolumeReader::new(vols_owned, chunk, allow_punch, total_size, true)
+        };
+        rdr.set_progress_tx(progress_tx);
         let mut buf = vec![0u8; 1 << 20];
         let mut first_pw_check = has_pw;
         loop {
@@ -252,6 +344,8 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
     let mut lines = BufReader::new(stdout);
     let mut current: Option<PathBuf> = None;
     let mut all_ok = false;
+    let mut read_bytes = 0u64;
+    let mut freed_bytes = 0u64;
     let mut raw = Vec::new();
     loop {
         raw.clear();
@@ -280,16 +374,35 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
                         break;
                     }
                     if let Some(prev) = current.replace(v.clone()) {
-                        eprintln!(
-                            "  [{}/{}] finished {}, deleting it",
-                            opts.vols
-                                .iter()
-                                .position(|v| *v == prev)
-                                .map_or(0, |i| i + 1),
-                            opts.vols.len(),
-                            prev.display()
-                        );
-                        fs_remove(&prev)?;
+                        let vol_idx = opts
+                            .vols
+                            .iter()
+                            .position(|x| *x == prev)
+                            .map_or(0, |i| i + 1);
+                        let sz = std::fs::metadata(&prev).map_or(0, |m| m.len());
+                        read_bytes += sz;
+                        if !opts.keep {
+                            let msg = format!(
+                                "[{}/{}] finished {}, deleting it",
+                                vol_idx,
+                                opts.vols.len(),
+                                prev.display()
+                            );
+                            eprintln!("  {msg}");
+                            if let Some(tx) = opts.progress_tx {
+                                let _ = tx.try_send(ProgressEvent::Log(msg));
+                            }
+                            fs_remove(&prev)?;
+                            freed_bytes += sz;
+                        }
+                        if let Some(tx) = opts.progress_tx {
+                            let _ = tx.try_send(ProgressEvent::Progress {
+                                read_bytes,
+                                total_bytes: opts.total_size,
+                                freed_bytes,
+                                speed_bps: 0.0,
+                            });
+                        }
                     }
                 }
                 Some(_) => {}
@@ -319,14 +432,26 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
             "unrar exited successfully but never reported 'All OK'; leaving the last volume in place"
         );
     }
-    if let Some(last) = current {
+    if !opts.keep
+        && let Some(last) = current
+    {
         fs_remove(&last)?;
     }
-    let left: Vec<_> = opts.vols.iter().filter(|v| v.exists()).collect();
-    if !left.is_empty() {
-        eprintln!(
-            "warning: these volumes were not announced by unrar and were left in place: {left:?}"
-        );
+    if let Some(tx) = opts.progress_tx {
+        let _ = tx.try_send(ProgressEvent::Progress {
+            read_bytes: opts.total_size,
+            total_bytes: opts.total_size,
+            freed_bytes: if opts.keep { 0 } else { opts.total_size },
+            speed_bps: 0.0,
+        });
+    }
+    if !opts.keep {
+        let left: Vec<_> = opts.vols.iter().filter(|v| v.exists()).collect();
+        if !left.is_empty() {
+            eprintln!(
+                "warning: these volumes were not announced by unrar and were left in place: {left:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -401,6 +526,30 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args_pw, vec!["x", "-o+", "-ps3cr3t"]);
+    }
+
+    #[test]
+    fn parse_unrar_lt_size_sums_files_and_skips_continuations() {
+        let sample = "\
+Name: folder
+Type: Directory
+
+Name: a.bin
+Type: File
+Size: 1000
+Flags: solid
+
+Name: b.bin
+Type: File
+Size: 2500
+Flags: split after
+
+Name: b.bin
+Type: File
+Size: 2500
+Flags: split before
+";
+        assert_eq!(parse_unrar_lt_size(sample), 3500);
     }
 
     #[test]

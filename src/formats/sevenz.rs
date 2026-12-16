@@ -10,11 +10,13 @@ use crate::io::reader::{
 };
 use crate::io::writer::{
     OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file, safe_join,
+    sync_dir,
 };
 use anyhow::{Context, Result, anyhow};
+use rayon::prelude::*;
 use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Password};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 struct VolSlice {
@@ -37,12 +39,13 @@ struct SevenZSource {
     pub vols_deleted: usize,
     chunk: u64,
     allow_punch: bool,
+    keep: bool,
     punch_active: bool,
     warned_no_punch: bool,
 }
 
 impl SevenZSource {
-    fn open(paths: &[PathBuf], chunk: usize, allow_punch: bool) -> Result<Self> {
+    fn open(paths: &[PathBuf], chunk: usize, allow_punch: bool, keep: bool) -> Result<Self> {
         let mut vols = Vec::with_capacity(paths.len());
         let mut off = 0u64;
         for p in paths {
@@ -67,7 +70,8 @@ impl SevenZSource {
             freed_total: 0,
             vols_deleted: 0,
             chunk: chunk as u64,
-            allow_punch,
+            allow_punch: allow_punch && !keep,
+            keep,
             punch_active: false,
             warned_no_punch: false,
         })
@@ -95,7 +99,7 @@ impl SevenZSource {
     }
 
     fn maybe_reclaim(&mut self) -> io::Result<()> {
-        if !self.punch_active || self.pos < self.freed_to.saturating_add(self.chunk) {
+        if self.keep || !self.punch_active || self.pos < self.freed_to.saturating_add(self.chunk) {
             return Ok(());
         }
         let target = self.pos;
@@ -155,7 +159,7 @@ impl SevenZSource {
     fn finish(&mut self) -> io::Result<()> {
         for v in &mut self.vols {
             let _ = v.file.take();
-            if !v.deleted && v.path.exists() {
+            if !self.keep && !v.deleted && v.path.exists() {
                 fs::remove_file(&v.path)?;
                 v.deleted = true;
                 self.vols_deleted += 1;
@@ -213,12 +217,23 @@ impl Seek for SevenZSource {
 }
 
 /// Validate the `.7z` header (and password, if encrypted) without modifying any files.
-/// Returns the number of compression blocks (`blocks.len()`).
-pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<usize> {
-    let mut src = SevenZSource::open(vols, 64 << 20, false)?;
+/// Returns `(blocks.len(), uncompressed_bytes, max_block_uncompressed_bytes)`.
+pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64, u64)> {
+    let mut src = SevenZSource::open(vols, 64 << 20, false, true)?;
     let pw = password.map_or_else(Password::empty, Password::from);
     let ar = Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?;
-    Ok(ar.blocks.len())
+    let uncompressed = ar
+        .files
+        .iter()
+        .filter(|f| !f.is_directory && !f.is_anti_item)
+        .fold(0u64, |acc, f| acc.saturating_add(f.size));
+    let max_block = ar
+        .blocks
+        .iter()
+        .map(|b| b.get_unpack_size())
+        .max()
+        .unwrap_or(0);
+    Ok((ar.blocks.len(), uncompressed, max_block))
 }
 
 /// Virtual `Read + Seek` view presenting cached `sig_header` + `next_header` so
@@ -279,12 +294,24 @@ pub fn extract(
     password: Option<&str>,
     verbose: bool,
 ) -> Result<(Summary, u64, bool)> {
-    let mut src = SevenZSource::open(vols, chunk, allow_punch)?;
+    extract_with_keep(vols, chunk, allow_punch, false, out, password, verbose)
+}
+
+pub fn extract_with_keep(
+    vols: &[PathBuf],
+    chunk: usize,
+    allow_punch: bool,
+    keep: bool,
+    out: &Path,
+    password: Option<&str>,
+    verbose: bool,
+) -> Result<(Summary, u64, bool)> {
+    let mut src = SevenZSource::open(vols, chunk, allow_punch, keep)?;
     let pw = password.map_or_else(Password::empty, Password::from);
     let archive = Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?;
 
     let single_stream_blocks = archive.blocks.len() == archive.pack_sizes().len();
-    src.punch_active = single_stream_blocks;
+    src.punch_active = !keep && single_stream_blocks;
 
     let mut reader = ArchiveReader::from_archive(archive, src, pw);
     let mut sum = Summary::default();
@@ -469,57 +496,75 @@ pub fn try_extract_reverse(
         }
     }
 
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let workers = rayon::current_num_threads().max(1);
     let total_blocks = archive.blocks.len();
-    let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
 
-    for done_from_back in completed_blocks..total_blocks {
-        let block_idx = total_blocks - 1 - done_from_back;
-        let dec = BlockDecoder::new(threads, block_idx, &archive, &pw, &mut *rvs);
-        dec.for_each_entries(&mut |entry, r| {
-            if entry.is_anti_item() {
-                return Ok(true);
-            }
-            let dest = safe_join(out, entry.name()).map_err(|e| io::Error::other(e.to_string()))?;
-            if verbose {
-                eprintln!("\n  {}", entry.name());
-            }
-            if entry.is_directory() {
-                fs::create_dir_all(&dest)?;
-                return Ok(true);
-            }
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let decl_size = entry.size();
-            let file = create_output_file(&dest).map_err(|e| io::Error::other(e.to_string()))?;
-            let mut sink = if decl_size >= PIPE_THRESHOLD {
-                pipe.begin_file_sized(file, decl_size)?;
-                OutSink::Pipelined(&mut pipe)
-            } else {
-                OutSink::Direct(BufWriter::with_capacity(
-                    (decl_size as usize).clamp(4096, 256 * 1024),
-                    file,
-                ))
-            };
-            let mut written = 0u64;
-            loop {
-                let n = r.read(&mut scratch)?;
-                if n == 0 {
-                    break;
-                }
-                sink.write_all(&scratch[..n])?;
-                written += n as u64;
-            }
-            sink.finish()?;
-            sum.files += 1;
-            sum.bytes += written;
-            Ok(true)
-        })
-        .map_err(|e| anyhow!("{e}"))?;
+    let mut done_from_back = completed_blocks;
+    while done_from_back < total_blocks {
+        let batch_end = (done_from_back + workers).min(total_blocks);
+        let batch_stats: Vec<(u64, u64)> = (done_from_back..batch_end)
+            .into_par_iter()
+            .map(|idx| -> Result<(u64, u64)> {
+                let block_idx = total_blocks - 1 - idx;
+                let mut local_rvs = ReverseVolSet::open_readonly(vols_pb.clone(), vol_sizes)?;
+                let mut local_scratch = vec![0u8; SCRATCH_SIZE];
+                let mut local_files = 0u64;
+                let mut local_bytes = 0u64;
+                let dec = BlockDecoder::new(1, block_idx, &archive, &pw, &mut local_rvs);
+                dec.for_each_entries(&mut |entry, r| {
+                    if entry.is_anti_item() {
+                        return Ok(true);
+                    }
+                    let dest = safe_join(out, entry.name())
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    if verbose {
+                        eprintln!("\n  {}", entry.name());
+                    }
+                    if entry.is_directory() {
+                        fs::create_dir_all(&dest)?;
+                        return Ok(true);
+                    }
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let decl_size = entry.size();
+                    let file =
+                        create_output_file(&dest).map_err(|e| io::Error::other(e.to_string()))?;
+                    let mut out_w = BufWriter::with_capacity(
+                        (decl_size as usize).clamp(4096, 1024 * 1024),
+                        file,
+                    );
+                    let mut written = 0u64;
+                    loop {
+                        let n = r.read(&mut local_scratch)?;
+                        if n == 0 {
+                            break;
+                        }
+                        out_w.write_all(&local_scratch[..n])?;
+                        written += n as u64;
+                    }
+                    out_w.flush()?;
+                    out_w
+                        .into_inner()
+                        .map_err(|err| err.into_error())?
+                        .sync_all()?;
+                    local_files += 1;
+                    local_bytes += written;
+                    Ok(true)
+                })
+                .map_err(|e| anyhow!("{e}"))?;
+                Ok((local_files, local_bytes))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        pipe.flush_for_checkpoint()?;
+        for (f, b) in batch_stats {
+            sum.files += f;
+            sum.bytes += b;
+        }
+
+        sync_dir(out);
+        let lowest_block_idx = total_blocks - batch_end;
         let j = Journal::ReverseSevenZ {
             vol_paths: vol_paths.to_vec(),
             vol_sizes: vol_sizes.to_vec(),
@@ -527,13 +572,12 @@ pub fn try_extract_reverse(
             next_header_off,
             next_header: next_header.clone(),
             block_starts: block_starts.clone(),
-            completed_blocks: done_from_back + 1,
+            completed_blocks: batch_end,
         };
         journal::save(journal_path, &j)?;
-        rvs.truncate_to(block_starts[block_idx])?;
+        rvs.truncate_to(block_starts[lowest_block_idx])?;
+        done_from_back = batch_end;
     }
-
-    pipe.finish_all()?;
     rvs.delete_all()?;
     journal::remove_journal(journal_path);
     Ok(Some(sum))

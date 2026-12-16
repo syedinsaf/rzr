@@ -26,12 +26,14 @@ pub struct ZipEntryMeta {
     pub vol_idx: u32,
     pub lh_offset: u64,
     pub global_lh_offset: u64,
+    pub unix_mode: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TarEntryMeta {
     pub name: String,
     pub is_dir: bool,
+    pub mode: u32,
     pub header_global_off: u64,
     pub data_global_off: u64,
     pub size: u64,
@@ -73,6 +75,11 @@ pub enum Journal {
         next_header: Vec<u8>,
         block_starts: Vec<u64>,
         completed_blocks: usize,
+    },
+    DestructiveStarted {
+        vol_paths: Vec<String>,
+        vol_sizes: Vec<u64>,
+        reason: String,
     },
 }
 
@@ -173,6 +180,7 @@ fn put_zip_meta(w: &mut Vec<u8>, e: &ZipEntryMeta) {
     put_u32(w, e.vol_idx);
     put_u64(w, e.lh_offset);
     put_u64(w, e.global_lh_offset);
+    put_u32(w, e.unix_mode.unwrap_or(0));
 }
 
 fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
@@ -236,6 +244,7 @@ fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
             for e in entries {
                 put_str(w, &e.name);
                 put_u8(w, u8::from(e.is_dir));
+                put_u32(w, e.mode);
                 put_u64(w, e.header_global_off);
                 put_u64(w, e.data_global_off);
                 put_u64(w, e.size);
@@ -262,6 +271,15 @@ fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
                 put_u64(w, s);
             }
             put_u64(w, *completed_blocks as u64);
+        }
+        Journal::DestructiveStarted {
+            vol_paths,
+            vol_sizes,
+            reason,
+        } => {
+            put_u8(w, 5);
+            put_vols(w, vol_paths, vol_sizes);
+            put_str(w, reason);
         }
     }
 }
@@ -317,6 +335,10 @@ fn get_zip_meta(cur: &mut &[u8]) -> Result<ZipEntryMeta> {
         vol_idx: get_u32(cur)?,
         lh_offset: get_u64(cur)?,
         global_lh_offset: get_u64(cur)?,
+        unix_mode: match get_u32(cur)? {
+            0 => None,
+            m => Some(m),
+        },
     })
 }
 
@@ -376,6 +398,7 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
                 entries.push(TarEntryMeta {
                     name: get_str(cur)?,
                     is_dir: get_u8(cur)? != 0,
+                    mode: get_u32(cur)?,
                     header_global_off: get_u64(cur)?,
                     data_global_off: get_u64(cur)?,
                     size: get_u64(cur)?,
@@ -411,6 +434,15 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
                 completed_blocks,
             })
         }
+        5 => {
+            let (vol_paths, vol_sizes) = get_vols(cur)?;
+            let reason = get_str(cur)?;
+            Ok(Journal::DestructiveStarted {
+                vol_paths,
+                vol_sizes,
+                reason,
+            })
+        }
         tag => bail!("unknown journal variant {tag}"),
     }
 }
@@ -440,6 +472,7 @@ mod tests {
                 vol_idx: 0,
                 lh_offset: 0,
                 global_lh_offset: 0,
+                unix_mode: Some(0o755),
             }],
             completed: 1,
         };
