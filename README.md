@@ -7,8 +7,17 @@
 
 <p align="center">
   <a href="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml"><img src="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/syedinsaf/rzr/releases"><img src="https://img.shields.io/github/v/release/syedinsaf/rzr?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://github.com/syedinsaf/rzr/releases"><img src="https://img.shields.io/github/downloads/syedinsaf/rzr/total" alt="Downloads" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 licensed" /></a>
   <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-blue.svg" alt="Windows, Linux, and macOS" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/syedinsaf/rzr/releases">Download</a> •
+  <a href="#usage">Usage</a> •
+  <a href="#build">Build</a> •
+  <a href="#safety">Safety</a>
 </p>
 
 ---
@@ -72,6 +81,16 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 - Password field with copy/paste/selection/show-hide + **Verify** pre-flight button
 - **Chunk**, **RAM**, and **Keep Archive** controls with persisted settings and hover hints
 
+## Download & Verify
+
+Prebuilt CLI (`rzr-0.9.0-<platform>`) and desktop GUI (`rzr-gui-0.9.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+
+- **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
+- **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
+- **macOS:** `macos-arm64.tar.gz`, `macos-x86_64.tar.gz`
+
+Each release includes `checksums.txt` and per-archive `.sha256` files (`sha256sum -c *.sha256`).
+
 ## Build
 
 Requires Rust (`rust-version = 1.100`, edition 2024):
@@ -106,20 +125,22 @@ Output is written next to the archive in a folder named after it (`game.zip` →
 
 ### Options
 
-- `-c, --chunk-size <SIZE>`: Read buffer / reclaim granularity (`64M`, `512M`, `1G`, or bytes; min `64K`, max `4G`, default `64M`)
-- `--ram-budget <SIZE>`: Total RAM streaming budget for read-ahead and write-behind pools (`16M`–`4G`, auto-tuned from free RAM by default)
-- `-p, --password <PASSWORD>`: Archive password (also read from `$RZR_PASSWORD`)
-- `-y, --yes`: Start extraction without interactive confirmation
-- `-n, --dry-run`: List discovered volumes, run pre-flight checks, and exit without modifying anything
-- `-v, --verbose`: Print every extracted entry
-- `--unrar <PATH>`: Path to `unrar` executable (auto-detected from `PATH` / WinRAR `UnRAR.exe` / `./unrar.exe`, or override manually)
-- `--no-punch`: Disable hole punching (uses O(1) reverse truncation when possible, otherwise shift-and-truncate)
-- `--reverse`: Prefer O(1) reverse tail truncation + entry-level crash-recovery journal (ZIP, plain TAR, multi-block 7z)
-- `-k, --keep`: Keep the source archive intact instead of deleting/freeing consumed blocks
-- `--allow-unrecoverable`: Allow destructive extraction on non-resumable archives (compressed TAR, single-file/link/sparse plain TAR, solid 7z, RAR, single-entry compressed/encrypted ZIP)
-- `--replace`: Overwrite existing files if the destination folder is not empty
-- `--ignore-space`: Skip the pre-flight free disk space check (ZIP, 7z, plain TAR, RAR)
-- `--install-unrar`: Install `unrar` via your package manager (or fall back to RARLab's standalone `UnRAR.exe` on Windows) and exit
+| Option | Description |
+|---|---|
+| `-c, --chunk-size <SIZE>` | Read buffer / reclaim granularity (`64M`, `512M`, `1G`, or bytes; min `64K`, max `4G`, default `64M`) |
+| `--ram-budget <SIZE>` | Total RAM streaming budget for read-ahead and write-behind pools (`16M`–`4G`, auto-tuned from free RAM) |
+| `-p, --password <PASSWORD>` | Archive password (also read from `$RZR_PASSWORD`) |
+| `-y, --yes` | Start extraction without interactive confirmation |
+| `-n, --dry-run` | List discovered volumes, run pre-flight checks, and exit without modifying anything |
+| `-v, --verbose` | Print every extracted entry |
+| `--unrar <PATH>` | Path to `unrar` executable (auto-detected from `PATH` / WinRAR `UnRAR.exe` / `./unrar.exe`, or override) |
+| `--no-punch` | Disable hole punching (uses O(1) reverse truncation when possible, otherwise shift-and-truncate) |
+| `--reverse` | Prefer O(1) reverse tail truncation + entry-level crash-recovery journal (ZIP, plain TAR, multi-block 7z) |
+| `-k, --keep` | Keep the source archive intact instead of deleting/freeing consumed blocks |
+| `--allow-unrecoverable` | Allow destructive extraction on non-resumable archives (compressed TAR, single-file/link/sparse plain TAR, solid 7z, RAR, single-entry compressed/encrypted ZIP) |
+| `--replace` | Overwrite existing files if the destination folder is not empty |
+| `--ignore-space` | Skip the pre-flight free disk space check (ZIP, 7z, plain TAR, RAR) |
+| `--install-unrar` | Install `unrar` via your package manager (or fall back to RARLab's standalone `UnRAR.exe` on Windows) and exit |
 
 ## Safety
 
@@ -131,3 +152,7 @@ Output is written next to the archive in a folder named after it (`game.zip` →
 ## License
 
 [Apache-2.0](LICENSE)
+
+## Disclaimer
+
+Use at your own risk. Keep backups of irreplaceable archives whenever possible; the author and contributors are not responsible for data loss resulting from misuse, hardware failure, or interrupted non-resumable extractions.
