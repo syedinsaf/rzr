@@ -405,7 +405,7 @@ pub fn try_extract_reverse(
     resume: Option<Journal>,
 ) -> Result<Option<Summary>> {
     let pw = password.map_or_else(Password::empty, Password::from);
-    let (sig_header, next_header_off, next_header, block_starts, completed_blocks, archive) =
+    let (_sig_header, _next_header_off, _next_header, block_starts, completed_blocks, archive) =
         if let Some(Journal::ReverseSevenZ {
             sig_header,
             next_header_off,
@@ -464,7 +464,7 @@ pub fn try_extract_reverse(
                 block_starts: block_starts.clone(),
                 completed_blocks: 0,
             };
-            journal::save(journal_path, &j)?;
+            journal::save_reverse_init(journal_path, &j)?;
             (
                 sig_header,
                 next_header_off,
@@ -565,16 +565,7 @@ pub fn try_extract_reverse(
 
         sync_dir(out);
         let lowest_block_idx = total_blocks - batch_end;
-        let j = Journal::ReverseSevenZ {
-            vol_paths: vol_paths.to_vec(),
-            vol_sizes: vol_sizes.to_vec(),
-            sig_header,
-            next_header_off,
-            next_header: next_header.clone(),
-            block_starts: block_starts.clone(),
-            completed_blocks: batch_end,
-        };
-        journal::save(journal_path, &j)?;
+        journal::save_reverse_progress(journal_path, batch_end)?;
         rvs.truncate_to(block_starts[lowest_block_idx])?;
         done_from_back = batch_end;
     }

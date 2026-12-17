@@ -711,7 +711,7 @@ pub fn extract_reverse(
             entries: entries.clone(),
             completed: 0,
         };
-        journal::save(journal_path, &j)?;
+        journal::save_reverse_init(journal_path, &j)?;
     }
 
     let mut sum = Summary::default();
@@ -864,13 +864,7 @@ pub fn extract_reverse(
         }
 
         sync_dir(out);
-        let j = Journal::ReverseZip {
-            vol_paths: vol_paths.to_vec(),
-            vol_sizes: vol_sizes.to_vec(),
-            entries: entries.clone(),
-            completed: batch_end,
-        };
-        journal::save(journal_path, &j)?;
+        journal::save_reverse_progress(journal_path, batch_end)?;
         rvs.truncate_to(entries[batch_end - 1].global_lh_offset)?;
         done = batch_end;
     }

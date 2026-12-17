@@ -89,8 +89,10 @@ pub fn journal_path(dir: &Path, base: &str) -> PathBuf {
 
 pub fn remove_journal(path: &Path) {
     let _ = fs::remove_file(path);
-    let tmp = tmp_path(path);
-    let _ = fs::remove_file(tmp);
+    let _ = fs::remove_file(tmp_path(path));
+    let meta = meta_path(path);
+    let _ = fs::remove_file(&meta);
+    let _ = fs::remove_file(tmp_path(&meta));
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -99,18 +101,21 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn save(path: &Path, j: &Journal) -> Result<()> {
-    let mut payload = Vec::with_capacity(4096);
-    encode_journal(&mut payload, j);
-    let crc = crc32fast::hash(&payload);
+fn meta_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".meta");
+    PathBuf::from(os)
+}
 
+fn write_atomic(path: &Path, payload: &[u8]) -> Result<()> {
+    let crc = crc32fast::hash(payload);
     let tmp = tmp_path(path);
     {
         let mut f = File::create(&tmp)
             .with_context(|| format!("failed to write journal {}", tmp.display()))?;
         f.write_all(MAGIC)?;
         f.write_all(&crc.to_le_bytes())?;
-        f.write_all(&payload)?;
+        f.write_all(payload)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)
@@ -118,10 +123,30 @@ pub fn save(path: &Path, j: &Journal) -> Result<()> {
     Ok(())
 }
 
-pub fn load(path: &Path) -> Result<Option<Journal>> {
-    if !path.is_file() {
-        return Ok(None);
-    }
+pub fn save(path: &Path, j: &Journal) -> Result<()> {
+    let mut payload = Vec::with_capacity(4096);
+    encode_journal(&mut payload, j);
+    write_atomic(path, &payload)
+}
+
+/// Write static reverse-extraction metadata once to `<journal>.meta` and save an O(1)
+/// progress checkpoint to `<journal>`.
+pub fn save_reverse_init(path: &Path, j: &Journal) -> Result<()> {
+    let mut payload = Vec::with_capacity(4096);
+    encode_journal(&mut payload, j);
+    write_atomic(&meta_path(path), &payload)?;
+    save_reverse_progress(path, 0)
+}
+
+/// Write an O(1) 9-byte reverse-extraction progress checkpoint (`tag = 6 | completed`).
+pub fn save_reverse_progress(path: &Path, completed: usize) -> Result<()> {
+    let mut payload = [0u8; 9];
+    payload[0] = 6;
+    payload[1..9].copy_from_slice(&(completed as u64).to_le_bytes());
+    write_atomic(path, &payload)
+}
+
+fn read_verified_payload(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     File::open(path)
         .with_context(|| format!("failed to open journal {}", path.display()))?
@@ -135,7 +160,34 @@ pub fn load(path: &Path) -> Result<Option<Journal>> {
     if crc32fast::hash(payload) != exp_crc {
         bail!("corrupt journal checksum in {}", path.display());
     }
-    let mut cur = payload;
+    Ok(payload.to_vec())
+}
+
+pub fn load(path: &Path) -> Result<Option<Journal>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let payload = read_verified_payload(path)?;
+    let mut cur = payload.as_slice();
+    if cur.first().copied() == Some(6) {
+        let _ = get_u8(&mut cur)?;
+        let done = get_u64(&mut cur)? as usize;
+        let meta_payload = read_verified_payload(&meta_path(path))?;
+        let mut mcur = meta_payload.as_slice();
+        let mut j = decode_journal(&mut mcur)?;
+        match &mut j {
+            Journal::ReverseZip { completed, .. } | Journal::ReverseTar { completed, .. } => {
+                *completed = done;
+            }
+            Journal::ReverseSevenZ {
+                completed_blocks, ..
+            } => {
+                *completed_blocks = done;
+            }
+            _ => bail!("invalid reverse metadata journal tag"),
+        }
+        return Ok(Some(j));
+    }
     let j = decode_journal(&mut cur)?;
     Ok(Some(j))
 }
@@ -496,5 +548,41 @@ mod tests {
         assert!(load(&p).is_err());
 
         remove_journal(&p);
+    }
+
+    #[test]
+    fn reverse_init_and_o1_progress_roundtrip() {
+        let p = std::env::temp_dir().join(format!("rzr_jrev_{}.journal", std::process::id()));
+        remove_journal(&p);
+        let j = Journal::ReverseTar {
+            vol_paths: vec!["a.tar".into()],
+            vol_sizes: vec![4096],
+            entries: vec![TarEntryMeta {
+                name: "x.bin".into(),
+                is_dir: false,
+                mode: 0o644,
+                header_global_off: 0,
+                data_global_off: 512,
+                size: 100,
+            }],
+            completed: 0,
+        };
+        save_reverse_init(&p, &j).unwrap();
+        save_reverse_progress(&p, 7).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().len(), 21);
+
+        match load(&p).unwrap().unwrap() {
+            Journal::ReverseTar {
+                completed, entries, ..
+            } => {
+                assert_eq!(completed, 7);
+                assert_eq!(entries[0].name, "x.bin");
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        remove_journal(&p);
+        assert!(!p.exists());
+        assert!(!meta_path(&p).exists());
     }
 }

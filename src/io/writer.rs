@@ -331,8 +331,20 @@ pub(crate) fn open_resume_output_file(dest: &Path, written: u64) -> Result<File>
     Ok(f)
 }
 
+fn is_windows_reserved_name(part: &str) -> bool {
+    let trimmed = part.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || (stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9')
+            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT")))
+}
+
 /// Join an archive entry name onto `root`, refusing anything that would escape it
-/// (zip-slip: `../x`, absolute paths, drive letters).
+/// (zip-slip: `../x`, absolute paths, drive letters, and Windows reserved device names).
 pub(crate) fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
     let norm = name.replace('\\', "/");
     let mut p = root.to_path_buf();
@@ -342,7 +354,7 @@ pub(crate) fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
             "" | "." => {}
             ".." => bail!("refusing unsafe path in archive: {name}"),
             _ => {
-                if cfg!(windows) && part.contains(':') {
+                if cfg!(windows) && (part.contains(':') || is_windows_reserved_name(part)) {
                     bail!("refusing unsafe path in archive: {name}");
                 }
                 p.push(part);
@@ -369,6 +381,11 @@ mod tests {
         assert!(safe_join(root, "").is_err());
         if cfg!(windows) {
             assert!(safe_join(root, "C:evil.txt").is_err());
+            assert!(safe_join(root, "CON").is_err());
+            assert!(safe_join(root, "sub/nul.txt").is_err());
+            assert!(safe_join(root, "LPT1.log").is_err());
+            assert!(safe_join(root, "com9.").is_err());
+            assert!(safe_join(root, "console.txt").is_ok());
         }
     }
 }

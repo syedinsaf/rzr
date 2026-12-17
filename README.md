@@ -50,7 +50,7 @@ Measured on Windows 11 (Build 26300, NTFS), AMD Ryzen 9 9950X3D (16C/32T), 64 Gi
 - **Methodology:** Warm OS page cache, fresh archive copy per run, 2 timed runs averaged per workload (`rzr -y`)
 - **Payload:** Mixed-entropy data (50% random + 50% repeating pattern), 8 × 192 MiB files (1.5 GiB) for large-file tests; 2,000 × 128 KiB files (250 MiB) for small-file tests; 4 × 192 MiB files (768 MiB) for AES-256 ZIP
 
-| Workload | Time (`rzr 0.9.0`) | Throughput |
+| Workload | Time (`rzr 0.9.1`) | Throughput |
 |---|---|---|
 | **Deflate ZIP (1.5 GiB)** | **0.577 s** | 2,663.7 MiB/s |
 | **Stored ZIP (1.5 GiB)** | **0.734 s** | 2,093.5 MiB/s |
@@ -85,7 +85,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 
 ## Download & Verify
 
-Prebuilt CLI (`rzr-0.9.0-<platform>`) and desktop GUI (`rzr-gui-0.9.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+Prebuilt CLI (`rzr-0.9.1-<platform>`) and desktop GUI (`rzr-gui-0.9.1-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
 
 - **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
 - **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
