@@ -1149,7 +1149,7 @@ impl Render for RzrApp {
                                     .on_hover(cx.listener(|this, &hovered, _, cx| {
                                         this.set_hint(
                                             hovered,
-                                            "RAM budget (Default: Auto, up to 512 MiB; drops to 16 MiB on low RAM). Controls async read/write buffers.",
+                                            "RAM budget (Default: Auto): async read/write buffer pool. Lower on low-RAM systems; raise on high-RAM desktops.",
                                             cx,
                                         );
                                     }))
