@@ -3,8 +3,8 @@
 use crossbeam_channel::{Receiver, bounded};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, PathPromptOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, relative, rgb, size,
+    KeyDownEvent, MouseButton, PathPromptOptions, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
 use mimalloc::MiMalloc;
@@ -833,7 +833,7 @@ impl Render for RzrApp {
                         div()
                             .text_xs()
                             .text_color(text_muted)
-                            .child("SIMD + RAM Streaming Extractor  ·  v0.9.0"),
+                            .child("SIMD + RAM Streaming Extractor"),
                     ),
             )
             // Drop Zone + Browse Bar
@@ -1597,6 +1597,10 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(concat!("RZR v", env!("CARGO_PKG_VERSION")).into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |_, cx| cx.new(|cx| RzrApp::new(initial.clone(), cx)),
