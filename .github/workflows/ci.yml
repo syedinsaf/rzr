@@ -3,8 +3,14 @@ name: CI - Build & Test
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
   pull_request:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
