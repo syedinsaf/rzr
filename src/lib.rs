@@ -259,6 +259,22 @@ pub fn install_unrar() -> Result<PathBuf> {
             }
         }
 
+        let sig_ok = Command::new("powershell")
+            .env("RZR_SFX_PATH", &sfx_path)
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:RZR_SFX_PATH; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'win\\.rar|RARLab') { exit 1 }",
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !sig_ok {
+            let _ = fs::remove_file(&sfx_path);
+            anyhow::bail!(
+                "downloaded UnRAR installer failed Authenticode signature verification (expected valid win.rar/RARLab signature)"
+            );
+        }
+
         let extract_ok = Command::new(&sfx_path)
             .current_dir(&target_dir)
             .arg("-s")
