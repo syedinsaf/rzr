@@ -79,7 +79,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 - Drag-and-drop or browse any archive/split volume
 - Live progress, freed-bytes, speed, ETA, and console log
 - Password field with copy/paste/selection/show-hide + **Verify** pre-flight button
-- **Chunk**, **RAM**, and **Keep Archive** controls with persisted settings and hover hints
+- **Chunk**, **RAM**, **Keep Archive**, **Replace**, and **Unrecoverable** controls with persisted settings and hover hints
 
 ## Download & Verify
 
@@ -90,6 +90,23 @@ Prebuilt CLI (`rzr-0.9.0-<platform>`) and desktop GUI (`rzr-gui-0.9.0-<platform>
 - **macOS:** `macos-arm64.tar.gz`, `macos-x86_64.tar.gz`
 
 Each release includes `checksums.txt` and per-archive `.sha256` files (`sha256sum -c *.sha256`).
+
+### Linux GUI Runtime Dependencies
+
+If `rzr-gui` fails to start on Linux due to missing shared libraries or Vulkan:
+
+```sh
+# Arch Linux
+sudo pacman -S libxkbcommon libxkbcommon-x11 wayland libxcb vulkan-icd-loader fontconfig
+
+# Ubuntu / Debian
+sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libxcb1 libvulkan1 libfontconfig1
+
+# Fedora
+sudo dnf install libxkbcommon libxkbcommon-x11 libwayland-client libxcb vulkan-loader fontconfig
+```
+
+On VMs without a hardware GPU, install `vulkan-swrast` (Arch) or `mesa-vulkan-drivers` (Ubuntu/Debian/Fedora) for software Vulkan, or use the zero-dependency `linux-static-x86_64` CLI binary.
 
 ## Build
 
@@ -122,6 +139,8 @@ rzr -n game.zip                 # dry run: list volumes, run pre-flight checks, 
 ```
 
 Output is written next to the archive in a folder named after it (`game.zip` → `game/`).
+
+**When to tune `chunk` and `ram`:** Leave both at their defaults for normal use. Lower `--chunk-size` (e.g. `16M` or `4M`) if free disk space is razor-thin so space is reclaimed more often, or raise it (`256M`–`512M`) on large NVMe archives with headroom to reduce punch syscalls. Lower `--ram-budget` (`16M`–`64M`) on low-RAM VMs/containers, or raise it (`512M`–`2G`) on high-RAM desktops for larger read-ahead/write-behind bursts.
 
 ### Options
 
