@@ -134,6 +134,93 @@ pub fn parse_unrar_lt_size(output: &str) -> u64 {
     total
 }
 
+fn first_encrypted_file(output: &str) -> Option<(String, u64)> {
+    let mut name: Option<String> = None;
+    let mut is_file = false;
+    let mut size: Option<u64> = None;
+    let mut encrypted = false;
+
+    for raw_line in output.lines().chain(std::iter::once("")) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if is_file
+                && encrypted
+                && let Some(n) = name.take()
+            {
+                return Some((n, size.unwrap_or(u64::MAX)));
+            }
+            name = None;
+            is_file = false;
+            size = None;
+            encrypted = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Name:") {
+            name = Some(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("Type:") {
+            is_file = rest.trim().eq_ignore_ascii_case("File");
+        } else if let Some(rest) = line.strip_prefix("Size:") {
+            size = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("Flags:") {
+            encrypted = rest.contains("encrypted");
+        }
+    }
+    None
+}
+
+fn verify_rar_password(
+    unrar: &Path,
+    main: &Path,
+    pw: &str,
+    entry_name: &str,
+    entry_size: u64,
+) -> Result<()> {
+    if entry_size <= 64 * 1024 * 1024 {
+        let out = Command::new(unrar)
+            .arg("t")
+            .arg(format!("-p{pw}"))
+            .arg("-y")
+            .arg(main)
+            .arg(entry_name)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("could not start '{}'", unrar.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("Incorrect password")
+            || stdout.contains("Incorrect password")
+            || !out.status.success()
+        {
+            bail!("incorrect password");
+        }
+        return Ok(());
+    }
+
+    let mut child = Command::new(unrar)
+        .arg("p")
+        .arg("-inul")
+        .arg(format!("-p{pw}"))
+        .arg("-y")
+        .arg(main)
+        .arg(entry_name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("could not start '{}'", unrar.display()))?;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut probe = [0u8; 1];
+        let _ = stdout.read(&mut probe);
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Incorrect password") {
+        bail!("incorrect password");
+    }
+    Ok(())
+}
+
 /// Inspect a `.rar` / `.part1.rar` / `.r00` archive with `unrar lt` to get total uncompressed size.
 /// Returns `Ok(None)` for raw-split `.rar.001` streams where `unrar` cannot seek directly.
 pub fn preflight_size(
@@ -169,6 +256,12 @@ pub fn preflight_size(
             bail!("unrar pre-flight listing failed ({})", out.status);
         }
         bail!("unrar pre-flight listing failed: {msg}");
+    }
+    if let Some((enc_name, enc_size)) = first_encrypted_file(&stdout) {
+        match password {
+            None => bail!("archive is encrypted, a password is required"),
+            Some(pw) => verify_rar_password(unrar, main, pw, &enc_name, enc_size)?,
+        }
     }
     Ok(Some(parse_unrar_lt_size(&stdout)))
 }

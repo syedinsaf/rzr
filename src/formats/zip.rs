@@ -1567,7 +1567,78 @@ pub fn preflight(vols: &[PathBuf], split_z: bool) -> Result<()> {
 }
 
 /// Validate ZIP structure and return `(total_uncompressed, max_entry_uncompressed, entry_count)`.
-pub fn preflight_with_size(vols: &[PathBuf], split_z: bool) -> Result<(u64, u64, usize)> {
+fn verify_zip_password(
+    rvs: &mut ReverseVolSet,
+    entries: &[ZipEntryMeta],
+    password: Option<&str>,
+) -> Result<bool> {
+    let Some(enc) = entries
+        .iter()
+        .find(|e| (e.flags & 1 != 0) || e.aes_version != 0)
+    else {
+        return Ok(false);
+    };
+    let Some(pw) = password else {
+        bail!("{}: entry is encrypted, a password is required", enc.name);
+    };
+
+    rvs.seek(SeekFrom::Start(enc.global_lh_offset))?;
+    let mut lh = [0u8; 30];
+    rvs.read_exact(&mut lh)?;
+    if &lh[..4] != b"PK\x03\x04" {
+        bail!("{}: invalid local file header", enc.name);
+    }
+    let name_len = u16::from_le_bytes([lh[26], lh[27]]) as i64;
+    let extra_len = u16::from_le_bytes([lh[28], lh[29]]) as i64;
+    rvs.seek(SeekFrom::Current(name_len + extra_len))?;
+
+    if enc.aes_version != 0 {
+        let key_len: usize = match enc.aes_strength {
+            1 => 16,
+            2 => 24,
+            3 => 32,
+            _ => bail!(
+                "{}: unsupported WinZip AES key strength {}",
+                enc.name,
+                enc.aes_strength
+            ),
+        };
+        let salt_len = key_len / 2;
+        let overhead = salt_len as u64 + 2 + 10;
+        if enc.csize < overhead {
+            bail!("{}: corrupt AES entry", enc.name);
+        }
+        let mut salt = vec![0u8; salt_len];
+        rvs.read_exact(&mut salt)?;
+        let mut pw_verify = [0u8; 2];
+        rvs.read_exact(&mut pw_verify)?;
+        let mut derived = vec![0u8; 2 * key_len + 2];
+        pbkdf2::pbkdf2_hmac::<Sha1>(pw.as_bytes(), &salt, 1000, &mut derived);
+        if pw_verify != derived[2 * key_len..] {
+            bail!("wrong password");
+        }
+    } else {
+        let mut buf = BufReader::new(rvs);
+        let mut dec = Decrypt::new(&mut buf, pw.as_bytes());
+        let mut head = [0u8; 12];
+        dec.read_exact(&mut head)?;
+        let want = if enc.flags & 8 != 0 {
+            (enc.time >> 8) as u8
+        } else {
+            (enc.crc >> 24) as u8
+        };
+        if head[11] != want {
+            bail!("wrong password");
+        }
+    }
+    Ok(true)
+}
+
+pub fn preflight_with_size(
+    vols: &[PathBuf],
+    split_z: bool,
+    password: Option<&str>,
+) -> Result<(u64, u64, usize, bool)> {
     if let Some(first) = vols.first()
         && let Ok(mut f) = File::open(first)
     {
@@ -1586,13 +1657,14 @@ pub fn preflight_with_size(vols: &[PathBuf], split_z: bool) -> Result<(u64, u64,
         .collect::<io::Result<Vec<_>>>()?;
     let mut rvs = ReverseVolSet::open_readonly(vols.to_vec(), &vol_sizes)?;
     let entries = parse_central_directory(&mut rvs, split_z)?;
+    let has_encrypted = verify_zip_password(&mut rvs, &entries, password)?;
     let mut total = 0u64;
     let mut max_entry = 0u64;
     for e in &entries {
         total = total.saturating_add(e.usize_);
         max_entry = max_entry.max(e.usize_);
     }
-    Ok((total, max_entry, entries.len()))
+    Ok((total, max_entry, entries.len(), has_encrypted))
 }
 
 #[cfg(test)]

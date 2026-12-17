@@ -222,6 +222,30 @@ pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64
     let mut src = SevenZSource::open(vols, 64 << 20, false, true)?;
     let pw = password.map_or_else(Password::empty, Password::from);
     let ar = Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?;
+    if let Some(aes_block_idx) = ar.blocks.iter().position(|b| {
+        b.coders
+            .iter()
+            .any(|c| c.encoder_method_id() == sevenz_rust2::EncoderMethod::AES256_SHA256.id())
+    }) {
+        if password.is_none() {
+            return Err(anyhow!("archive is encrypted, a password is required"));
+        }
+        let mut verify_src = SevenZSource::open(vols, 64 << 20, false, true)?;
+        let dec = BlockDecoder::new(1, aes_block_idx, &ar, &pw, &mut verify_src);
+        dec.for_each_entries(&mut |entry, reader| {
+            if entry.is_directory || entry.is_anti_item {
+                return Ok(true);
+            }
+            if entry.size <= 64 * 1024 * 1024 {
+                io::copy(reader, &mut io::sink())?;
+            } else {
+                let mut probe = [0u8; 64 * 1024];
+                let _ = reader.read(&mut probe)?;
+            }
+            Ok(false)
+        })
+        .map_err(|_| anyhow!("incorrect password"))?;
+    }
     let uncompressed = ar
         .files
         .iter()

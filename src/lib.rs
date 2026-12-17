@@ -545,9 +545,12 @@ pub fn probe_archive_with_options(
     let prefer_reverse = !keep && !punch_ok;
     let preflight_msg = match set.family {
         Family::Zip => {
-            let (uncomp, max_entry, entry_count) =
-                zipstream::preflight_with_size(&set.vols, set.style == names::Style::ZipZ)
-                    .context("pre-flight check failed, nothing was touched")?;
+            let (uncomp, max_entry, entry_count, has_encrypted) = zipstream::preflight_with_size(
+                &set.vols,
+                set.style == names::Style::ZipZ,
+                password,
+            )
+            .context("pre-flight check failed, nothing was touched")?;
             let uses_reverse = !keep && (prefer_reverse || entry_count > 1);
             let eff_headroom = if uses_reverse {
                 headroom.max(max_entry)
@@ -580,13 +583,18 @@ pub fn probe_archive_with_options(
             {
                 unrec_note = "; non-resumable if interrupted during hole-punching — pass --allow-unrecoverable or -k/--keep";
             }
+            let pw_note = if has_encrypted && password.is_some() {
+                "; password verified"
+            } else {
+                ""
+            };
             match cap_note {
                 Some(note) => format!(
-                    "Pre-flight check passed (archive directory matches the volume set; {note}{unrec_note})."
+                    "Pre-flight check passed (archive directory matches the volume set{pw_note}; {note}{unrec_note})."
                 ),
                 None => {
                     format!(
-                        "Pre-flight check passed (archive directory matches the volume set{unrec_note})."
+                        "Pre-flight check passed (archive directory matches the volume set{pw_note}{unrec_note})."
                     )
                 }
             }
@@ -635,13 +643,18 @@ pub fn probe_archive_with_options(
             } else {
                 "; non-resumable if interrupted — pass --allow-unrecoverable or -k/--keep"
             };
+            let pw_note = if password.is_some() {
+                "; password verified"
+            } else {
+                ""
+            };
             match cap_note {
                 Some(note) => format!(
-                    "Pre-flight check passed (using unrar at {}; {note}{unrec_note}).",
+                    "Pre-flight check passed (using unrar at {}{pw_note}; {note}{unrec_note}).",
                     unrar.display()
                 ),
                 None => format!(
-                    "Pre-flight check passed (using unrar at {}{unrec_note}).",
+                    "Pre-flight check passed (using unrar at {}{pw_note}{unrec_note}).",
                     unrar.display()
                 ),
             }
@@ -745,8 +758,8 @@ pub fn extract_with_progress(
             .context("pre-flight check failed, nothing was touched")?;
         let reclaimable = if opts.keep { 0 } else { set.total_size };
         if set.family == Family::Zip {
-            let (uncomp, max_entry, entry_count) =
-                zipstream::preflight_with_size(&set.vols, set.style == names::Style::ZipZ)
+            let (uncomp, max_entry, entry_count, _) =
+                zipstream::preflight_with_size(&set.vols, set.style == names::Style::ZipZ, pw)
                     .context("pre-flight check failed, nothing was touched")?;
             let uses_reverse = !opts.keep && (prefer_reverse || entry_count > 1);
             let eff_headroom = if uses_reverse {
@@ -1328,7 +1341,7 @@ mod tests {
         let zpath = base.join("broken.zip");
         fs::write(&zpath, vec![0u8; 128]).unwrap();
         assert!(
-            zipstream::preflight_with_size(std::slice::from_ref(&zpath), false)
+            zipstream::preflight_with_size(std::slice::from_ref(&zpath), false, None)
                 .unwrap_err()
                 .to_string()
                 .contains("zeroed")
