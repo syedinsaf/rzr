@@ -1,24 +1,26 @@
-<h1 align="center">RZR (<code>rzr</code>)</h1>
+<!-- markdownlint-configure-file {
+  "MD033": false,
+  "MD041": false
+} -->
 
-<p align="center">
-  SIMD + adaptive RAM-streaming archive extractor that frees consumed archive blocks as it unpacks —<br>
-  so a 180 GiB archive that unpacks to 200 GiB needs ~200 GiB of free space instead of 380 GiB.
-</p>
+<div align="center">
 
-<p align="center">
-  <a href="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml"><img src="https://github.com/syedinsaf/rzr/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/syedinsaf/rzr/releases"><img src="https://img.shields.io/github/v/release/syedinsaf/rzr?include_prereleases&label=release" alt="Release" /></a>
-  <a href="https://github.com/syedinsaf/rzr/releases"><img src="https://img.shields.io/github/downloads/syedinsaf/rzr/total" alt="Downloads" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 licensed" /></a>
-  <img src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-blue.svg" alt="Windows, Linux, and macOS" />
-</p>
+# RZR (`rzr`)
 
-<p align="center">
-  <a href="https://github.com/syedinsaf/rzr/releases">Download</a> •
-  <a href="#usage">Usage</a> •
-  <a href="#build">Build</a> •
-  <a href="#safety">Safety</a>
-</p>
+SIMD + adaptive RAM-streaming archive extractor that frees consumed archive blocks as it unpacks — so a 180 GiB archive that unpacks to 200 GiB needs ~200 GiB of free space instead of 380 GiB.
+
+[![CI](https://img.shields.io/github/actions/workflow/status/syedinsaf/rzr/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&color=rust)](https://github.com/syedinsaf/rzr/actions/workflows/ci.yml)
+[![GitHub release](https://img.shields.io/github/v/release/syedinsaf/rzr?include_prereleases&style=for-the-badge&logo=github&logoColor=white&color=rust)](https://github.com/syedinsaf/rzr/releases)
+[![Downloads](https://img.shields.io/github/downloads/syedinsaf/rzr/total?style=for-the-badge&logo=github&logoColor=white&color=rust)](https://github.com/syedinsaf/rzr/releases)
+[![License](https://img.shields.io/github/license/syedinsaf/rzr?style=for-the-badge&logo=github&logoColor=white&color=rust)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-rust?style=for-the-badge)
+
+[Download](https://github.com/syedinsaf/rzr/releases) •
+[Usage](#usage) •
+[Build](#build) •
+[Safety](#safety)
+
+</div>
 
 ---
 
