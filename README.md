@@ -7,7 +7,7 @@
 
 # RZR (`rzr`)
 
-SIMD + adaptive RAM-streaming archive extractor that frees consumed archive blocks as it unpacks — so a 180 GiB archive that unpacks to 200 GiB needs ~200 GiB of free space instead of 380 GiB.
+RZR (razor) is a SIMD + adaptive RAM-streaming archive extractor that frees consumed archive blocks as it unpacks — so a 180 GiB archive that unpacks to 200 GiB needs ~200 GiB of free space instead of 380 GiB.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/syedinsaf/rzr/ci.yml?style=for-the-badge&logo=githubactions&logoColor=white&color=rust)](https://github.com/syedinsaf/rzr/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/syedinsaf/rzr?include_prereleases&style=for-the-badge&logo=github&logoColor=white&color=rust)](https://github.com/syedinsaf/rzr/releases)
