@@ -1462,6 +1462,8 @@ impl Render for RzrApp {
                                                 })
                                                 .detach();
                                             }
+                                            #[cfg(not(target_os = "windows"))]
+                                            let _ = (this, cx);
                                         }))
                                         .child(if self.context_menu_busy {
                                             "Context Menu: ..."
