@@ -824,7 +824,10 @@ mod tests {
             fresh.is_err(),
             "fresh run against an invalid output dir must fail; Ok(None) would mean the archive \n             is single-block and reverse mode never applied"
         );
-        assert!(jp.exists(), "journal must exist after the fresh run journaled");
+        assert!(
+            jp.exists(),
+            "journal must exist after the fresh run journaled"
+        );
         assert_eq!(
             fs::metadata(&p7z).unwrap().len(),
             sz,
@@ -842,7 +845,11 @@ mod tests {
         assert_eq!(sum.files, N as u64);
         for &i in &[0usize, N / 2, N - 1] {
             let name = format!("file_{:04}.bin", i);
-            assert_eq!(fs::read(out.join(&name)).unwrap(), payloads[i], "content of {name}");
+            assert_eq!(
+                fs::read(out.join(&name)).unwrap(),
+                payloads[i],
+                "content of {name}"
+            );
         }
         assert!(!p7z.exists());
         assert!(!jp.exists());
@@ -967,8 +974,17 @@ mod tests {
         fs::write(&bad_out, b"block me").unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
         assert!(
-            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, Some("pw123"), false, None)
-                .is_err()
+            try_extract_reverse(
+                &mut rvs,
+                &jp,
+                &vp,
+                &vs,
+                &bad_out,
+                Some("pw123"),
+                false,
+                None
+            )
+            .is_err()
         );
         assert!(jp.exists());
 
@@ -982,7 +998,11 @@ mod tests {
         assert_eq!(sum.files, 5);
         for (i, payload) in payloads.iter().enumerate() {
             let name = format!("sec_{i}.bin");
-            assert_eq!(fs::read(out.join(&name)).unwrap(), *payload, "content of {name}");
+            assert_eq!(
+                fs::read(out.join(&name)).unwrap(),
+                *payload,
+                "content of {name}"
+            );
         }
         assert!(!p7z.exists());
         assert!(!jp.exists());
