@@ -266,6 +266,8 @@ struct CachedHeaderSource {
     sig_header: [u8; 32],
     next_header_off: u64,
     next_header: Vec<u8>,
+    header_pack_off: u64,
+    header_pack: Vec<u8>,
     virtual_len: u64,
     pos: u64,
 }
@@ -274,11 +276,21 @@ impl Read for CachedHeaderSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let nh_start = 32 + self.next_header_off;
         let nh_end = nh_start + self.next_header.len() as u64;
+        let hp_end = self.header_pack_off + self.header_pack.len() as u64;
         let mut copied = 0usize;
         if self.pos < 32 {
             let start = self.pos as usize;
             let n = (32 - start).min(buf.len());
             buf[..n].copy_from_slice(&self.sig_header[start..start + n]);
+            self.pos += n as u64;
+            copied += n;
+        } else if !self.header_pack.is_empty()
+            && self.pos >= self.header_pack_off
+            && self.pos < hp_end
+        {
+            let start = (self.pos - self.header_pack_off) as usize;
+            let n = (self.header_pack.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&self.header_pack[start..start + n]);
             self.pos += n as u64;
             copied += n;
         } else if self.pos >= nh_start && self.pos < nh_end {
@@ -436,6 +448,8 @@ pub fn try_extract_reverse(
             next_header,
             block_starts,
             completed_blocks,
+            header_pack_off,
+            header_pack,
             ..
         }) = resume
         {
@@ -443,6 +457,8 @@ pub fn try_extract_reverse(
                 sig_header,
                 next_header_off,
                 next_header: next_header.clone(),
+                header_pack_off,
+                header_pack,
                 virtual_len: 32 + next_header_off + next_header.len() as u64,
                 pos: 0,
             };
@@ -473,6 +489,32 @@ pub fn try_extract_reverse(
             if ar.blocks.len() <= 1 || ar.blocks.len() != ar.pack_sizes().len() {
                 return Ok(None);
             }
+            // The encoded header's packed data lives between the end of the file pack data
+            // and the start header's property buffer. Reverse-mode truncation consumes it as
+            // extraction proceeds, so cache it in the journal; resume serves it from there
+            // to re-decode the header. Archives with a raw (uncompressed) header have an
+            // empty gap here and need no cache.
+            let total_pack: u64 = ar
+                .pack_sizes()
+                .iter()
+                .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
+                .unwrap_or(u64::MAX);
+            let file_data_end = 32u64
+                .saturating_add(ar.pack_pos())
+                .saturating_add(total_pack);
+            let nh_start = 32 + next_header_off;
+            let mut header_pack = Vec::new();
+            let mut header_pack_off = 0u64;
+            if nh_start > file_data_end {
+                let gap = nh_start - file_data_end;
+                if gap > 64 * 1024 * 1024 {
+                    return Ok(None);
+                }
+                header_pack_off = file_data_end;
+                header_pack = vec![0u8; gap as usize];
+                rvs.seek(SeekFrom::Start(file_data_end))?;
+                rvs.read_exact(&mut header_pack)?;
+            }
             let mut off = 32 + ar.pack_pos();
             let mut block_starts = Vec::with_capacity(ar.blocks.len());
             for &sz in ar.pack_sizes() {
@@ -487,6 +529,8 @@ pub fn try_extract_reverse(
                 next_header: next_header.clone(),
                 block_starts: block_starts.clone(),
                 completed_blocks: 0,
+                header_pack_off,
+                header_pack,
             };
             journal::save_reverse_init(journal_path, &j)?;
             (
@@ -727,6 +771,222 @@ mod tests {
             assert_eq!(fs::read(out.join("first.bin")).unwrap(), p1);
             assert_eq!(fs::read(out.join("second.bin")).unwrap(), p2);
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverse_sevenz_resume_from_fresh_journal() {
+        let base = std::env::temp_dir().join(format!("rzr_7z_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Many small entries: each gets its own pack stream (so reverse mode applies), and the
+        // header is big enough that LZMA compression pays off, forcing the writer to store an
+        // ENCODED (compressed) header. That encoded header lives in the archive tail, which
+        // reverse-mode truncation consumes; the journal must carry it for resume to work.
+        const N: usize = 1000;
+        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 64]).collect();
+        let p7z = base.join("many.7z");
+        {
+            let mut w = ArchiveWriter::create(&p7z).unwrap();
+            for (i, payload) in payloads.iter().enumerate() {
+                let name = format!("file_{:04}.bin", i);
+                w.push_archive_entry(ArchiveEntry::new_file(&name), Some(payload.as_slice()))
+                    .unwrap();
+            }
+            w.finish().unwrap();
+        }
+
+        // Sanity: the archive must actually use an encoded header, otherwise this test would
+        // silently stop exercising the bug.
+        let raw = fs::read(&p7z).unwrap();
+        let nh_off = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+        assert_eq!(
+            raw[32 + nh_off],
+            0x17,
+            "test requires a K_ENCODED_HEADER archive (writer stored the header raw)"
+        );
+
+        let sz = raw.len() as u64;
+        let vp = vec![p7z.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "many");
+
+        // Point a fresh run at a regular file as the output directory. The run fails when it
+        // tries to create output files, but only after `save_reverse_init` has written the
+        // journal. That leaves the exact state a crash would: a valid journal, an intact
+        // archive, and nothing extracted yet.
+        let bad_out = base.join("not_a_dir");
+        fs::write(&bad_out, b"block me").unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        let fresh = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None);
+        assert!(
+            fresh.is_err(),
+            "fresh run against an invalid output dir must fail; Ok(None) would mean the archive \n             is single-block and reverse mode never applied"
+        );
+        assert!(jp.exists(), "journal must exist after the fresh run journaled");
+        assert_eq!(
+            fs::metadata(&p7z).unwrap().len(),
+            sz,
+            "archive must be untouched by the failed run"
+        );
+
+        // Resuming from that journal must reproduce the full extraction.
+        let j = journal::load(&jp).unwrap().expect("journal must load");
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j))
+            .expect("resume from a fresh journal must succeed")
+            .expect("multi-block archive should use reverse mode");
+        assert_eq!(sum.files, N as u64);
+        for &i in &[0usize, N / 2, N - 1] {
+            let name = format!("file_{:04}.bin", i);
+            assert_eq!(fs::read(out.join(&name)).unwrap(), payloads[i], "content of {name}");
+        }
+        assert!(!p7z.exists());
+        assert!(!jp.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverse_sevenz_resume_after_simulated_partial_crash() {
+        let base = std::env::temp_dir().join(format!("rzr_7z_partial_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Same setup as the fresh-journal resume test: many entries force an encoded header.
+        const N: usize = 1000;
+        let payloads: Vec<Vec<u8>> = (0..N).map(|i| vec![i as u8; 64]).collect();
+        let p7z = base.join("many.7z");
+        {
+            let mut w = ArchiveWriter::create(&p7z).unwrap();
+            for (i, payload) in payloads.iter().enumerate() {
+                let name = format!("file_{:04}.bin", i);
+                w.push_archive_entry(ArchiveEntry::new_file(&name), Some(payload.as_slice()))
+                    .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let raw = fs::read(&p7z).unwrap();
+        let nh_off = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+        assert_eq!(
+            raw[32 + nh_off],
+            0x17,
+            "test requires a K_ENCODED_HEADER archive"
+        );
+
+        let sz = raw.len() as u64;
+        let vp = vec![p7z.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "many");
+
+        // A fresh run against an invalid output dir writes the journal, then fails.
+        let bad_out = base.join("not_a_dir");
+        fs::write(&bad_out, b"block me").unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        assert!(try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None).is_err());
+        assert!(jp.exists());
+
+        // Simulate a crash after N-1 blocks were extracted from the back: the archive is
+        // truncated to the start of the one remaining block, the journal checkpoint says
+        // N-1 done, and the already-extracted file is on disk. This is the exact state a
+        // SIGKILL mid-extraction leaves behind.
+        let j0 = journal::load(&jp).unwrap().expect("journal must load");
+        let block_starts = match &j0 {
+            Journal::ReverseSevenZ { block_starts, .. } => block_starts.clone(),
+            _ => panic!("wrong variant"),
+        };
+        let total = block_starts.len();
+        assert_eq!(total, N, "each entry should be its own block");
+        let done = N - 1;
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(
+            out.join(format!("file_{:04}.bin", total - 1)),
+            &payloads[total - 1],
+        )
+        .unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        rvs.truncate_to(block_starts[total - done]).unwrap();
+        journal::save_reverse_progress(&jp, done).unwrap();
+
+        // Resume must extract the single remaining block and finish cleanly.
+        let j = journal::load(&jp).unwrap().expect("journal must load");
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j))
+            .expect("resume after a partial crash must succeed")
+            .expect("multi-block archive should use reverse mode");
+        assert_eq!(sum.files, 1);
+        assert_eq!(fs::read(out.join("file_0000.bin")).unwrap(), payloads[0]);
+        assert_eq!(fs::read(out.join("file_0999.bin")).unwrap(), payloads[999]);
+        assert!(!p7z.exists());
+        assert!(!jp.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reverse_sevenz_resume_encrypted_header() {
+        let base = std::env::temp_dir().join(format!("rzr_7z_enc_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // AES content methods make the writer encrypt the header, which forces the
+        // K_ENCODED_HEADER path regardless of header size.
+        let p7z = base.join("enc.7z");
+        let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![i as u8; 4096]).collect();
+        {
+            let mut w = ArchiveWriter::create(&p7z).unwrap();
+            w.set_content_methods(vec![
+                AesEncoderOptions::new(Password::from("pw123")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ]);
+            for (i, payload) in payloads.iter().enumerate() {
+                let name = format!("sec_{i}.bin");
+                w.push_archive_entry(ArchiveEntry::new_file(&name), Some(payload.as_slice()))
+                    .unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let raw = fs::read(&p7z).unwrap();
+        let nh_off = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+        assert_eq!(
+            raw[32 + nh_off],
+            0x17,
+            "test requires an encrypted/encoded header"
+        );
+
+        let sz = raw.len() as u64;
+        let vp = vec![p7z.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "enc");
+
+        let bad_out = base.join("not_a_dir");
+        fs::write(&bad_out, b"block me").unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        assert!(
+            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, Some("pw123"), false, None)
+                .is_err()
+        );
+        assert!(jp.exists());
+
+        let j = journal::load(&jp).unwrap().expect("journal must load");
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
+        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, Some("pw123"), false, Some(j))
+            .expect("resume of an encrypted-header archive must succeed")
+            .expect("multi-block archive should use reverse mode");
+        assert_eq!(sum.files, 5);
+        for (i, payload) in payloads.iter().enumerate() {
+            let name = format!("sec_{i}.bin");
+            assert_eq!(fs::read(out.join(&name)).unwrap(), *payload, "content of {name}");
+        }
+        assert!(!p7z.exists());
+        assert!(!jp.exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }
