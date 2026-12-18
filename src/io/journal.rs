@@ -75,6 +75,12 @@ pub enum Journal {
         next_header: Vec<u8>,
         block_starts: Vec<u64>,
         completed_blocks: usize,
+        // Encoded-header pack data cached for resume: the region between the end of the
+        // file pack data and the start header's property buffer. Reverse-mode truncation
+        // consumes this region as extraction proceeds, so resume needs it cached here to
+        // re-decode the header.
+        header_pack_off: u64,
+        header_pack: Vec<u8>,
     },
     DestructiveStarted {
         vol_paths: Vec<String>,
@@ -311,6 +317,8 @@ fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
             next_header,
             block_starts,
             completed_blocks,
+            header_pack_off,
+            header_pack,
         } => {
             put_u8(w, 4);
             put_vols(w, vol_paths, vol_sizes);
@@ -323,6 +331,9 @@ fn encode_journal(w: &mut Vec<u8>, j: &Journal) {
                 put_u64(w, s);
             }
             put_u64(w, *completed_blocks as u64);
+            put_u64(w, *header_pack_off);
+            put_u32(w, header_pack.len() as u32);
+            w.extend_from_slice(header_pack);
         }
         Journal::DestructiveStarted {
             vol_paths,
@@ -476,6 +487,15 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
                 block_starts.push(get_u64(cur)?);
             }
             let completed_blocks = get_u64(cur)? as usize;
+            // Journals written before the header-pack cache existed end here; default to
+            // empty so they still load (resuming those will fail, exactly as before).
+            let (header_pack_off, header_pack) = if cur.is_empty() {
+                (0, Vec::new())
+            } else {
+                let off = get_u64(cur)?;
+                let len = get_u32(cur)? as usize;
+                (off, take(cur, len)?.to_vec())
+            };
             Ok(Journal::ReverseSevenZ {
                 vol_paths,
                 vol_sizes,
@@ -484,6 +504,8 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
                 next_header,
                 block_starts,
                 completed_blocks,
+                header_pack_off,
+                header_pack,
             })
         }
         5 => {
@@ -584,5 +606,55 @@ mod tests {
         remove_journal(&p);
         assert!(!p.exists());
         assert!(!meta_path(&p).exists());
+    }
+
+    #[test]
+    fn old_format_reverse_sevenz_journal_loads() {
+        let p = std::env::temp_dir().join(format!("rzr_j7z_old_{}.journal", std::process::id()));
+        remove_journal(&p);
+        let j = Journal::ReverseSevenZ {
+            vol_paths: vec!["a.7z".into()],
+            vol_sizes: vec![4096],
+            sig_header: [7u8; 32],
+            next_header_off: 100,
+            next_header: vec![1, 2, 3, 4],
+            block_starts: vec![32, 64, 96],
+            completed_blocks: 1,
+            header_pack_off: 42,
+            header_pack: vec![9, 9, 9],
+        };
+        // Encode the current format, then chop the trailing header-pack fields to
+        // reproduce a journal written before the header cache existed.
+        let mut payload = Vec::new();
+        encode_journal(&mut payload, &j);
+        let tail = 8 + 4 + 3; // header_pack_off + length prefix + 3 bytes
+        let old_payload = payload[..payload.len() - tail].to_vec();
+        write_atomic(&p, &old_payload).unwrap();
+
+        match load(&p).unwrap().unwrap() {
+            Journal::ReverseSevenZ {
+                vol_paths,
+                vol_sizes,
+                sig_header,
+                next_header_off,
+                next_header,
+                block_starts,
+                completed_blocks,
+                header_pack_off,
+                header_pack,
+            } => {
+                assert_eq!(vol_paths, vec!["a.7z".to_string()]);
+                assert_eq!(vol_sizes, vec![4096]);
+                assert_eq!(sig_header, [7u8; 32]);
+                assert_eq!(next_header_off, 100);
+                assert_eq!(next_header, vec![1, 2, 3, 4]);
+                assert_eq!(block_starts, vec![32, 64, 96]);
+                assert_eq!(completed_blocks, 1);
+                assert_eq!(header_pack_off, 0);
+                assert!(header_pack.is_empty());
+            }
+            _ => panic!("wrong variant"),
+        }
+        remove_journal(&p);
     }
 }
