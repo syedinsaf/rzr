@@ -168,6 +168,23 @@ fn first_encrypted_file(output: &str) -> Option<(String, u64)> {
     None
 }
 
+/// Classify the result of `unrar t` for one entry. Only unrar's explicit
+/// password marker counts as a wrong password; any other failure is surfaced
+/// with its real message so a corrupt archive is not blamed on the password.
+fn classify_unrar_test_result(success: bool, stdout: &str, stderr: &str) -> Result<()> {
+    if stderr.contains("Incorrect password") || stdout.contains("Incorrect password") {
+        bail!("incorrect password");
+    }
+    if !success {
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("unrar archive test failed without details");
+        }
+        bail!("unrar archive test failed: {msg}");
+    }
+    Ok(())
+}
+
 fn verify_rar_password(
     unrar: &Path,
     main: &Path,
@@ -187,13 +204,7 @@ fn verify_rar_password(
             .with_context(|| format!("could not start '{}'", unrar.display()))?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("Incorrect password")
-            || stdout.contains("Incorrect password")
-            || !out.status.success()
-        {
-            bail!("incorrect password");
-        }
-        return Ok(());
+        return classify_unrar_test_result(out.status.success(), &stdout, &stderr);
     }
 
     let mut child = Command::new(unrar)
@@ -652,5 +663,29 @@ Flags: split before
         fs_remove(&tmp).unwrap();
         assert!(!tmp.exists());
         assert!(fs_remove(&tmp).is_err());
+    }
+
+    #[test]
+    fn unrar_test_result_classification() {
+        // An explicit password marker is the only wrong-password signal.
+        let e = classify_unrar_test_result(false, "", "Incorrect password").unwrap_err();
+        assert_eq!(format!("{e:#}"), "incorrect password");
+        let e = classify_unrar_test_result(false, "Incorrect password", "").unwrap_err();
+        assert_eq!(format!("{e:#}"), "incorrect password");
+
+        // Any other failure must surface the real message, not a password claim.
+        let e = classify_unrar_test_result(false, "", "ERRORS: checksum error").unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "unrar archive test failed: ERRORS: checksum error"
+        );
+        let e = classify_unrar_test_result(false, "", "   ").unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "unrar archive test failed without details"
+        );
+
+        // Success is success.
+        assert!(classify_unrar_test_result(true, "No errors", "").is_ok());
     }
 }

@@ -221,7 +221,14 @@ impl Seek for SevenZSource {
 pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64, u64)> {
     let mut src = SevenZSource::open(vols, 64 << 20, false, true)?;
     let pw = password.map_or_else(Password::empty, Password::from);
-    let ar = Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?;
+    let ar = Archive::read(&mut src, &pw).map_err(|e| match e {
+        // The encrypted header did not decode with this password. The crate cannot
+        // tell a wrong password from a corrupt header, so stay honest about it.
+        sevenz_rust2::Error::MaybeBadPassword(_) => {
+            anyhow!("the password may be incorrect, or the archive header may be corrupted")
+        }
+        other => anyhow!("{other}"),
+    })?;
     if let Some(aes_block_idx) = ar.blocks.iter().position(|b| {
         b.coders
             .iter()
@@ -230,6 +237,14 @@ pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64
         if password.is_none() {
             return Err(anyhow!("archive is encrypted, a password is required"));
         }
+        // If the header itself was encrypted, the read above already validated the
+        // password, so a verification failure below means the data is damaged rather
+        // than the password being wrong. With a plaintext header (the 7-Zip default)
+        // the password is unvalidated and a decode failure is ambiguous.
+        let header_encrypted = {
+            let mut probe = SevenZSource::open(vols, 64 << 20, false, true)?;
+            Archive::read(&mut probe, &Password::empty()).is_err()
+        };
         let mut verify_src = SevenZSource::open(vols, 64 << 20, false, true)?;
         let dec = BlockDecoder::new(1, aes_block_idx, &ar, &pw, &mut verify_src);
         dec.for_each_entries(&mut |entry, reader| {
@@ -244,7 +259,17 @@ pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64
             }
             Ok(false)
         })
-        .map_err(|_| anyhow!("incorrect password"))?;
+        .map_err(|_| {
+            if header_encrypted {
+                anyhow!(
+                    "archive data failed verification; the archive appears corrupted or was modified after it was created"
+                )
+            } else {
+                anyhow!(
+                    "archive data failed to decode; the password may be incorrect, or the archive may be corrupted"
+                )
+            }
+        })?;
     }
     let uncompressed = ar
         .files
@@ -1006,6 +1031,88 @@ mod tests {
         }
         assert!(!p7z.exists());
         assert!(!jp.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sevenz_preflight_password_error_classification() {
+        let base = std::env::temp_dir().join(format!("rzr_7z_pwclass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Encrypted-header archive (the sevenz-rust2 writer default).
+        let p7z = base.join("enc.7z");
+        {
+            let mut w = ArchiveWriter::create(&p7z).unwrap();
+            w.set_content_methods(vec![
+                AesEncoderOptions::new(Password::from("pw123")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ]);
+            let pa = vec![7u8; 50_000];
+            let pb = vec![9u8; 60_000];
+            w.push_archive_entry(ArchiveEntry::new_file("a.bin"), Some(pa.as_slice()))
+                .unwrap();
+            w.push_archive_entry(ArchiveEntry::new_file("b.bin"), Some(pb.as_slice()))
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        // The correct password passes pre-flight.
+        assert!(preflight(std::slice::from_ref(&p7z), Some("pw123")).is_ok());
+
+        // Wrong password on an encrypted header: an honest ambiguous message, not
+        // a raw crate debug dump.
+        let e = preflight(std::slice::from_ref(&p7z), Some("wrong")).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("may be incorrect"), "unexpected: {msg}");
+        assert!(!msg.contains("MaybeBadPassword"), "unexpected: {msg}");
+
+        // Corrupt the file data while leaving the header intact: the password was
+        // validated by the header decode, so this must be reported as corruption,
+        // not as a wrong password.
+        let raw = fs::read(&p7z).unwrap();
+        let mut corrupt = raw.clone();
+        corrupt[40] ^= 0xFF;
+        let pc = base.join("corrupt.7z");
+        fs::write(&pc, &corrupt).unwrap();
+        let e = preflight(std::slice::from_ref(&pc), Some("pw123")).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("corrupted"), "unexpected: {msg}");
+        assert!(!msg.contains("incorrect password"), "unexpected: {msg}");
+        assert!(!msg.contains("wrong password"), "unexpected: {msg}");
+
+        // Plaintext-header archive (matches real 7-Zip defaults): a wrong password
+        // and corrupt data are indistinguishable, so the message stays ambiguous.
+        let pplain = base.join("plain.7z");
+        {
+            let mut w = ArchiveWriter::create(&pplain).unwrap();
+            w.set_encrypt_header(false);
+            w.set_content_methods(vec![
+                AesEncoderOptions::new(Password::from("pw123")).into(),
+                EncoderConfiguration::new(EncoderMethod::LZMA2),
+            ]);
+            let pa = vec![7u8; 50_000];
+            let pb = vec![9u8; 60_000];
+            w.push_archive_entry(ArchiveEntry::new_file("a.bin"), Some(pa.as_slice()))
+                .unwrap();
+            w.push_archive_entry(ArchiveEntry::new_file("b.bin"), Some(pb.as_slice()))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let e = preflight(std::slice::from_ref(&pplain), Some("wrong")).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("may be incorrect"), "unexpected: {msg}");
+
+        let raw2 = fs::read(&pplain).unwrap();
+        let mut corrupt2 = raw2.clone();
+        corrupt2[40] ^= 0xFF;
+        let pcc = base.join("corrupt-plain.7z");
+        fs::write(&pcc, &corrupt2).unwrap();
+        let e = preflight(std::slice::from_ref(&pcc), Some("pw123")).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("may be incorrect"), "unexpected: {msg}");
+        assert!(!msg.contains("incorrect password"), "unexpected: {msg}");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -197,6 +197,33 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+/// How a failure message relates to the archive password. Drives whether the
+/// password modal opens and how the failure is worded.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PwHint {
+    /// Not a password-related failure.
+    None,
+    /// The password is required or was explicitly rejected; prompt for re-entry.
+    Retry,
+    /// A decode failure that may or may not be password-related; prompt for
+    /// re-entry without asserting the password is wrong.
+    Ambiguous,
+}
+
+fn classify_pw_error(msg: &str) -> PwHint {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("incorrect password")
+        || lower.contains("wrong password")
+        || lower.contains("password is required")
+    {
+        PwHint::Retry
+    } else if lower.contains("password may be incorrect") {
+        PwHint::Ambiguous
+    } else {
+        PwHint::None
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Stage {
     Idle,
@@ -520,9 +547,7 @@ impl RzrApp {
                     }
                     Err(e) => {
                         let raw = format!("{e:#}");
-                        let lower = raw.to_ascii_lowercase();
-                        let is_pw_err = (lower.contains("password") || lower.contains("encrypted"))
-                            && !lower.contains("allow-unrecoverable");
+                        let pw_hint = classify_pw_error(&raw);
                         let msg = if raw.contains("not a recognised archive name") {
                             "Not an archive — drop a .zip, .rar, .7z, or .tar file.".to_string()
                         } else {
@@ -531,7 +556,7 @@ impl RzrApp {
                         this.status_text = msg.clone();
                         this.push_log(msg);
                         this.stage = Stage::Error;
-                        if is_pw_err {
+                        if pw_hint != PwHint::None {
                             this.show_password_modal = true;
                             this.password_focused = true;
                             if this.password.is_empty() {
@@ -545,9 +570,16 @@ impl RzrApp {
                                 );
                             } else {
                                 this.pw_verified_by_probe = true;
-                                this.push_log("WRONG PASSWORD — PLEASE TRY AGAIN".into());
-                                this.password_error =
-                                    Some("Incorrect password. Please try again.".into());
+                                if pw_hint == PwHint::Retry {
+                                    this.push_log("WRONG PASSWORD — PLEASE TRY AGAIN".into());
+                                    this.password_error =
+                                        Some("Incorrect password. Please try again.".into());
+                                } else {
+                                    this.push_log(
+                                        "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED".into(),
+                                    );
+                                    this.password_error = Some(capitalize_first(&raw));
+                                }
                                 this.pw_anchor = Some(0);
                                 this.pw_cursor = this.password.len();
                             }
@@ -700,12 +732,10 @@ impl RzrApp {
                             }
                             Err(e) => {
                                 let msg = format!("{e:#}");
-                                let lower = msg.to_ascii_lowercase();
+                                let pw_hint = classify_pw_error(&msg);
                                 this.stage = Stage::Error;
                                 this.status_text = format!("Failed: {msg}");
-                                if (lower.contains("password") || lower.contains("encrypted"))
-                                    && !lower.contains("allow-unrecoverable")
-                                {
+                                if pw_hint != PwHint::None {
                                     this.show_password_modal = true;
                                     this.password_focused = true;
                                     if this.password.is_empty() {
@@ -717,10 +747,17 @@ impl RzrApp {
                                             "Password detected. Please enter it in the box.".into(),
                                         );
                                     } else {
-                                        this.push_log(
-                                            "WRONG PASSWORD — EXTRACTION STOPPED (ARCHIVE IS STILL INTACT)"
-                                                .into(),
-                                        );
+                                        if pw_hint == PwHint::Retry {
+                                            this.push_log(
+                                                "WRONG PASSWORD — EXTRACTION STOPPED (ARCHIVE IS STILL INTACT)"
+                                                    .into(),
+                                            );
+                                        } else {
+                                            this.push_log(
+                                                "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED"
+                                                    .into(),
+                                            );
+                                        }
                                         this.password_error = Some(capitalize_first(&msg));
                                         this.pw_anchor = Some(0);
                                         this.pw_cursor = this.password.len();
@@ -2177,4 +2214,66 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pw_error_classification() {
+        // Definitive password failures prompt a retry.
+        assert_eq!(classify_pw_error("incorrect password"), PwHint::Retry);
+        assert_eq!(classify_pw_error("wrong password"), PwHint::Retry);
+        assert_eq!(
+            classify_pw_error("incorrect password; remaining volumes were NOT deleted"),
+            PwHint::Retry
+        );
+        assert_eq!(
+            classify_pw_error("archive is encrypted, a password is required"),
+            PwHint::Retry
+        );
+        assert_eq!(
+            classify_pw_error("data.bin: entry is encrypted, a password is required"),
+            PwHint::Retry
+        );
+
+        // Ambiguous decode failures prompt a retry without asserting the password
+        // is wrong.
+        assert_eq!(
+            classify_pw_error(
+                "archive data failed to decode; the password may be incorrect, or the archive may be corrupted"
+            ),
+            PwHint::Ambiguous
+        );
+        assert_eq!(
+            classify_pw_error(
+                "the password may be incorrect, or the archive header may be corrupted"
+            ),
+            PwHint::Ambiguous
+        );
+
+        // Corruption and other failures must not open the password modal.
+        assert_eq!(
+            classify_pw_error(
+                "archive data failed verification; the archive appears corrupted or was modified after it was created"
+            ),
+            PwHint::None
+        );
+        assert_eq!(
+            classify_pw_error(
+                "single-entry compressed/encrypted ZIP cannot be resumed if interrupted during hole-punching; pass --allow-unrecoverable to proceed destructively or -k/--keep"
+            ),
+            PwHint::None
+        );
+        assert_eq!(
+            classify_pw_error("unrar archive test failed: ERRORS: checksum error"),
+            PwHint::None
+        );
+        assert_eq!(
+            classify_pw_error("unrar pre-flight listing failed: cannot open file"),
+            PwHint::None
+        );
+        assert_eq!(classify_pw_error("no space left on device"), PwHint::None);
+    }
 }
