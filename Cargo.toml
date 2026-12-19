@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "rzr"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Syed Insaf <syedinsaf@proton.me>"]
