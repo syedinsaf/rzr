@@ -732,8 +732,39 @@ pub fn extract_with_progress(
     progress_tx: Option<Sender<ProgressEvent>>,
 ) -> Result<Summary> {
     if let Some((jpath, j, out_dir)) = find_journal(&opts.archive)? {
-        simd::init_stream_budget(opts.chunk, opts.ram_budget);
-        return run_resume(opts, &jpath, j, &out_dir, progress_tx);
+        if opts.keep {
+            // --keep was requested but a journal from an earlier run exists. Resume
+            // frees the archive as it extracts, the opposite of keep, so we must not
+            // resume destructively. If the journal shows nothing was freed yet the
+            // archive is still intact: honor keep by discarding the stale journal and
+            // falling through to a fresh non-destructive extraction. Otherwise the
+            // archive was already partially freed and keep can no longer protect it.
+            let freed = match &j {
+                Journal::ReverseZip { completed, .. } => *completed > 0,
+                Journal::ReverseTar { completed, .. } => *completed > 0,
+                Journal::ReverseSevenZ {
+                    completed_blocks, ..
+                } => *completed_blocks > 0,
+                Journal::ForwardZip {
+                    archive_freed_to, ..
+                } => *archive_freed_to > 0,
+                Journal::DestructiveStarted { .. } => true,
+            };
+            if !freed {
+                journal::remove_journal(&jpath);
+            } else if matches!(j, Journal::DestructiveStarted { .. }) {
+                anyhow::bail!(
+                    "a previous destructive extraction was interrupted; parts of the archive were already freed and cannot be resumed or restarted"
+                );
+            } else {
+                anyhow::bail!(
+                    "a previous run without --keep already freed part of this archive, so --keep can no longer protect it; re-run without --keep to resume and finish extracting"
+                );
+            }
+        } else {
+            simd::init_stream_budget(opts.chunk, opts.ram_budget);
+            return run_resume(opts, &jpath, j, &out_dir, progress_tx);
+        }
     }
 
     let set = names::discover(&opts.archive)?;
@@ -1411,6 +1442,184 @@ mod tests {
         };
         extract_with_progress(&opts, None).unwrap();
         assert_eq!(fs::read(base.join("sample/save.txt")).unwrap(), b"new-data");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Build a minimal valid ZIP with stored (uncompressed) entries, mirroring the
+    /// hand-rolled builder used in the zip.rs tests so resume journals can be
+    /// exercised against a real archive.
+    fn write_stored_zip(path: &Path, entries: &[(&[u8], &[u8])]) {
+        use std::io::{Seek, Write};
+        let mut f = fs::File::create(path).unwrap();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let off = f.stream_position().unwrap() as u32;
+            let crc = crc32fast::hash(data);
+            // Local file header (30 bytes + name).
+            let mut lh = Vec::new();
+            lh.extend_from_slice(&0x04034b50u32.to_le_bytes()); // SIG_LOCAL
+            lh.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            lh.extend_from_slice(&0x800u16.to_le_bytes()); // flags: UTF-8 name
+            lh.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            lh.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            lh.extend_from_slice(&crc.to_le_bytes());
+            lh.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+            lh.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+            lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            lh.extend_from_slice(name);
+            f.write_all(&lh).unwrap();
+            f.write_all(data).unwrap();
+            // Central directory header (46 bytes + name).
+            cd.extend_from_slice(&0x02014b50u32.to_le_bytes()); // SIG_CD
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0x800u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&0u16.to_le_bytes()); // method
+            cd.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes()); // extra + comment len
+            cd.extend_from_slice(&0u32.to_le_bytes()); // disk + internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&off.to_le_bytes()); // local header offset
+            cd.extend_from_slice(name);
+        }
+        let cd_off = f.stream_position().unwrap() as u32;
+        f.write_all(&cd).unwrap();
+        // End of central directory record (22 bytes).
+        f.write_all(&0x06054b50u32.to_le_bytes()).unwrap(); // SIG_EOCD
+        f.write_all(&0u32.to_le_bytes()).unwrap(); // disk numbers
+        f.write_all(&(entries.len() as u16).to_le_bytes()).unwrap(); // records on this disk
+        f.write_all(&(entries.len() as u16).to_le_bytes()).unwrap(); // total records
+        f.write_all(&(cd.len() as u32).to_le_bytes()).unwrap(); // cd size
+        f.write_all(&cd_off.to_le_bytes()).unwrap(); // cd offset
+        f.write_all(&0u16.to_le_bytes()).unwrap(); // comment len
+    }
+
+    fn keep_opts(archive: PathBuf, keep: bool) -> ExtractOptions {
+        ExtractOptions {
+            archive,
+            chunk: 64 << 10,
+            ram_budget: None,
+            password: None,
+            verbose: false,
+            unrar: None,
+            no_punch: false,
+            reverse: false,
+            keep,
+            allow_unrecoverable: false,
+            replace: false,
+            ignore_space: false,
+            skip_preflight: false,
+            show_cli_progress: false,
+        }
+    }
+
+    #[test]
+    fn keep_on_resume_honors_intact_journal() {
+        let base = std::env::temp_dir().join(format!("rzr_keep_intact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let p1 = b"first entry stored data ".repeat(500);
+        let p2 = b"second entry stored data ".repeat(500);
+        let zp = base.join("sample.zip");
+        write_stored_zip(
+            &zp,
+            &[
+                (b"one.bin".as_slice(), p1.as_slice()),
+                (b"two.bin".as_slice(), p2.as_slice()),
+            ],
+        );
+        let orig = fs::read(&zp).unwrap();
+
+        // Journal as if a reverse run was interrupted before freeing anything:
+        // completed == 0 and the archive is untouched.
+        let sz = fs::metadata(&zp).unwrap().len();
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "sample");
+        let mut rvs = reader::ReverseVolSet::open(vec![zp.clone()], &vs).unwrap();
+        let mut entries = zipstream::parse_central_directory(&mut rvs, false).unwrap();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.global_lh_offset));
+        journal::save(
+            &jp,
+            &Journal::ReverseZip {
+                vol_paths: vp,
+                vol_sizes: vs,
+                entries,
+                completed: 0,
+            },
+        )
+        .unwrap();
+        drop(rvs);
+
+        extract_with_progress(&keep_opts(zp.clone(), true), None).unwrap();
+
+        // The archive must be byte-identical: --keep was honored, nothing freed.
+        assert_eq!(fs::read(&zp).unwrap(), orig);
+        // Files were extracted through the fresh non-destructive path.
+        assert_eq!(fs::read(base.join("sample/one.bin")).unwrap(), p1);
+        assert_eq!(fs::read(base.join("sample/two.bin")).unwrap(), p2);
+        // The stale journal is cleaned up so it does not trigger again.
+        assert!(!jp.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_on_resume_bails_when_archive_already_freed() {
+        let base = std::env::temp_dir().join(format!("rzr_keep_freed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let p1 = b"first entry stored data ".repeat(500);
+        let p2 = b"second entry stored data ".repeat(500);
+        let zp = base.join("sample.zip");
+        write_stored_zip(
+            &zp,
+            &[
+                (b"one.bin".as_slice(), p1.as_slice()),
+                (b"two.bin".as_slice(), p2.as_slice()),
+            ],
+        );
+
+        // Journal as if a reverse run completed the highest-offset entry and
+        // truncated its tail, then crashed before the next entry: something WAS
+        // freed, so --keep can no longer protect the archive.
+        let sz = fs::metadata(&zp).unwrap().len();
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "sample");
+        let mut rvs = reader::ReverseVolSet::open(vec![zp.clone()], &vs).unwrap();
+        let mut entries = zipstream::parse_central_directory(&mut rvs, false).unwrap();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.global_lh_offset));
+        rvs.truncate_to(entries[0].global_lh_offset).unwrap();
+        drop(rvs);
+        journal::save(
+            &jp,
+            &Journal::ReverseZip {
+                vol_paths: vp,
+                vol_sizes: vs,
+                entries,
+                completed: 1,
+            },
+        )
+        .unwrap();
+        let freed_len = fs::metadata(&zp).unwrap().len();
+
+        let err = extract_with_progress(&keep_opts(zp.clone(), true), None)
+            .err()
+            .expect("expected --keep resume to be refused");
+        let msg = format!("{:#}", err);
+        // Honest refusal: explain that --keep can't be used and to re-run without it.
+        assert!(msg.contains("--keep"), "unexpected message: {msg}");
+        // The archive must not be freed any further.
+        assert_eq!(fs::metadata(&zp).unwrap().len(), freed_len);
 
         let _ = fs::remove_dir_all(&base);
     }
