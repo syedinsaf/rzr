@@ -184,6 +184,11 @@ pub fn prevalidate_stream(vols: &[PathBuf], comp: TarCompression, out: &Path) ->
             );
         }
         check_pax_sparse(&mut ent, &raw_path)?;
+        if etype.is_gnu_sparse() {
+            bail!(
+                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
+            );
+        }
         if etype.is_dir() && is_dot_root(&raw_path) {
             continue;
         }
@@ -242,6 +247,11 @@ pub fn extract(
             );
         }
         check_pax_sparse(&mut ent, &raw_path)?;
+        if etype.is_gnu_sparse() {
+            bail!(
+                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
+            );
+        }
 
         if etype.is_dir() && is_dot_root(&raw_path) {
             fs::create_dir_all(out)?;
@@ -365,6 +375,11 @@ pub fn preflight_size(vols: &[PathBuf]) -> Result<(u64, u64, usize)> {
             );
         }
         check_pax_sparse(&mut ent, &raw_path)?;
+        if etype.is_gnu_sparse() {
+            bail!(
+                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
+            );
+        }
         if !etype.is_dir() || !is_dot_root(&raw_path) {
             let dest = safe_join(Path::new("."), &raw_path)?;
             if etype == EntryType::Symlink {
@@ -417,7 +432,9 @@ pub fn scan_plain_tar(rvs: &mut ReverseVolSet) -> Result<Vec<TarEntryMeta>> {
         }
         check_pax_sparse(&mut ent, &raw_path)?;
         if etype.is_gnu_sparse() {
-            bail!("{raw_path}: GNU sparse tar entries require forward extraction");
+            bail!(
+                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
+            );
         }
         if matches!(etype, EntryType::Symlink | EntryType::Link) {
             // Plain TAR reverse mode cannot safely defer arbitrary links if truncated mid-way;
@@ -838,6 +855,71 @@ mod tests {
         let sz = fs::metadata(&tp).unwrap().len();
         let mut rvs = ReverseVolSet::open_readonly(vec![tp], &[sz]).unwrap();
         assert!(scan_plain_tar(&mut rvs).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gnu_sparse_entry_rejected_in_forward_paths() {
+        let base = std::env::temp_dir().join(format!("rzr_gnu_sparse_fwd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Hand-rolled old-GNU-format sparse entry with the same layout
+        // `tar --sparse` writes: typeflag 'S', size field = on-disk size
+        // (1024), realsize = logical size (4608), data blocks at offsets 0
+        // and 4096 with a hole between them. tar-rs expands holes into zero
+        // padding when reading, so an unguarded forward extraction writes
+        // 4608 bytes from this ~2.5 KiB archive.
+        let tp = base.join("sparse.tar");
+        {
+            let f = fs::File::create(&tp).unwrap();
+            let mut b = tar::Builder::new(f);
+
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::GNUSparse);
+            h.set_size(1024);
+            h.set_mode(0o644);
+            {
+                let gnu = h.as_gnu_mut().unwrap();
+                gnu.set_real_size(4608);
+                gnu.sparse[0].set_offset(0);
+                gnu.sparse[0].set_length(512);
+                gnu.sparse[1].set_offset(4096);
+                gnu.sparse[1].set_length(512);
+                gnu.set_is_extended(false);
+            }
+            h.set_cksum();
+
+            let mut payload = vec![b'A'; 512];
+            payload.extend_from_slice(&vec![b'B'; 512]);
+            b.append_data(&mut h, "vm.img", payload.as_slice()).unwrap();
+            b.finish().unwrap();
+        }
+
+        let sz = fs::metadata(&tp).unwrap().len();
+
+        // Every forward entry point must reject it before touching anything.
+        let err = preflight_size(std::slice::from_ref(&tp))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("GNU sparse"), "unexpected: {err}");
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let err = prevalidate_stream(std::slice::from_ref(&tp), TarCompression::None, &out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("GNU sparse"), "unexpected: {err}");
+
+        let mut rdr = VolumeReader::new_keep(vec![tp], 64 << 10, sz, false);
+        let res = extract(&mut rdr, TarCompression::None, &out, false);
+        let err = match res {
+            Ok(_) => panic!("forward extract accepted a GNU sparse entry"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("GNU sparse"), "unexpected: {err}");
+        assert!(!out.join("vm.img").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
