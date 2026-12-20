@@ -85,7 +85,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 
 ## Download & Verify
 
-Prebuilt CLI (`rzr-0.9.3-<platform>`) and desktop GUI (`rzr-gui-0.9.3-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+Prebuilt CLI (`rzr-0.9.4-<platform>`) and desktop GUI (`rzr-gui-0.9.4-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
 
 - **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
 - **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
