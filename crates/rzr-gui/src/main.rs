@@ -240,6 +240,7 @@ struct RzrApp {
     password_focused: bool,
     selected_archive: Option<PathBuf>,
     probe: Option<ProbeReport>,
+    probe_epoch: u64,
     password: String,
     pw_cursor: usize,
     pw_anchor: Option<usize>,
@@ -319,6 +320,7 @@ impl RzrApp {
             password_focused: false,
             selected_archive: initial_archive.clone(),
             probe: None,
+            probe_epoch: 0,
             password: String::new(),
             pw_cursor: 0,
             pw_anchor: None,
@@ -467,10 +469,7 @@ impl RzrApp {
         }
     }
 
-    fn start_probe(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.stage == Stage::Extracting {
-            return;
-        }
+    fn begin_probe(&mut self, path: PathBuf) -> u64 {
         if self.selected_archive.as_ref() != Some(&path) {
             self.password.clear();
             self.pw_cursor = 0;
@@ -489,6 +488,15 @@ impl RzrApp {
         self.speed_bps = 0.0;
         self.stage = Stage::Probing;
         self.status_text = format!("Inspecting {}...", path.display());
+        self.probe_epoch = self.probe_epoch.wrapping_add(1);
+        self.probe_epoch
+    }
+
+    fn start_probe(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.stage == Stage::Extracting {
+            return;
+        }
+        let epoch = self.begin_probe(path.clone());
         let pw = (!self.password.is_empty()).then(|| self.password.clone());
         let keep = self.keep;
         let replace = self.replace;
@@ -511,85 +519,94 @@ impl RzrApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(report) => {
-                        let had_pw_modal = this.show_password_modal && !this.password.is_empty();
-                        this.total_bytes = report.total_size;
-                        this.status_text = report.preflight_msg.replace(
-                            "pass --allow-unrecoverable or -k/--keep",
-                            "enable Unrecoverable or Keep Archive",
-                        );
-                        this.push_log(format!(
-                            "Detected {} ({}, {} volume(s))",
-                            report.family_label,
-                            fmt_bytes(report.total_size),
-                            report.vols.len()
-                        ));
-                        if had_pw_modal {
-                            if this.pw_verified_by_probe
-                                || report.preflight_msg.contains("password verified")
-                            {
-                                this.push_log(
-                                    "PASSWORD IS CORRECT — TO PROCEED YOU MUST CONFIRM".into(),
-                                );
-                            } else {
-                                this.push_log(
-                                    "Password entered (verified on extract). Click Extract & Confirm to proceed."
-                                        .into(),
-                                );
-                            }
-                        }
-                        this.probe = Some(report);
-                        this.show_password_modal = false;
-                        this.password_error = None;
-                        this.password_focused = false;
-                        this.stage = Stage::Ready;
-                    }
-                    Err(e) => {
-                        let raw = format!("{e:#}");
-                        let pw_hint = classify_pw_error(&raw);
-                        let msg = if raw.contains("not a recognised archive name") {
-                            "Not an archive — drop a .zip, .rar, .7z, or .tar file.".to_string()
-                        } else {
-                            format!("Pre-flight failed: {raw}")
-                        };
-                        this.status_text = msg.clone();
-                        this.push_log(msg);
-                        this.stage = Stage::Error;
-                        if pw_hint != PwHint::None {
-                            this.show_password_modal = true;
-                            this.password_focused = true;
-                            if this.password.is_empty() {
-                                this.status_text =
-                                    "Password detected — enter password to continue.".into();
-                                this.push_log(
-                                    "PASSWORD DETECTED — PLEASE ENTER IT IN THE BOX".into(),
-                                );
-                                this.password_error = Some(
-                                    "Password detected. Please enter it in the box.".into(),
-                                );
-                            } else {
-                                this.pw_verified_by_probe = true;
-                                if pw_hint == PwHint::Retry {
-                                    this.push_log("WRONG PASSWORD — PLEASE TRY AGAIN".into());
-                                    this.password_error =
-                                        Some("Incorrect password. Please try again.".into());
-                                } else {
-                                    this.push_log(
-                                        "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED".into(),
-                                    );
-                                    this.password_error = Some(capitalize_first(&raw));
-                                }
-                                this.pw_anchor = Some(0);
-                                this.pw_cursor = this.password.len();
-                            }
-                        }
-                    }
-                }
-                cx.notify();
+                this.on_probe_result(epoch, res, cx);
             });
         })
         .detach();
+    }
+
+    fn on_probe_result(
+        &mut self,
+        epoch: u64,
+        res: anyhow::Result<ProbeReport>,
+        cx: &mut Context<Self>,
+    ) {
+        // A newer probe was started while this one was running, so this result
+        // is stale. Applying it would overwrite the current selection and could
+        // extract the wrong archive and delete its volumes.
+        if self.probe_epoch != epoch {
+            return;
+        }
+        match res {
+            Ok(report) => {
+                let had_pw_modal = self.show_password_modal && !self.password.is_empty();
+                self.total_bytes = report.total_size;
+                self.status_text = report.preflight_msg.replace(
+                    "pass --allow-unrecoverable or -k/--keep",
+                    "enable Unrecoverable or Keep Archive",
+                );
+                self.push_log(format!(
+                    "Detected {} ({}, {} volume(s))",
+                    report.family_label,
+                    fmt_bytes(report.total_size),
+                    report.vols.len()
+                ));
+                if had_pw_modal {
+                    if self.pw_verified_by_probe
+                        || report.preflight_msg.contains("password verified")
+                    {
+                        self.push_log("PASSWORD IS CORRECT — TO PROCEED YOU MUST CONFIRM".into());
+                    } else {
+                        self.push_log(
+                            "Password entered (verified on extract). Click Extract & Confirm to proceed."
+                                .into(),
+                        );
+                    }
+                }
+                self.probe = Some(report);
+                self.show_password_modal = false;
+                self.password_error = None;
+                self.password_focused = false;
+                self.stage = Stage::Ready;
+            }
+            Err(e) => {
+                let raw = format!("{e:#}");
+                let pw_hint = classify_pw_error(&raw);
+                let msg = if raw.contains("not a recognised archive name") {
+                    "Not an archive — drop a .zip, .rar, .7z, or .tar file.".to_string()
+                } else {
+                    format!("Pre-flight failed: {raw}")
+                };
+                self.status_text = msg.clone();
+                self.push_log(msg);
+                self.stage = Stage::Error;
+                if pw_hint != PwHint::None {
+                    self.show_password_modal = true;
+                    self.password_focused = true;
+                    if self.password.is_empty() {
+                        self.status_text = "Password detected — enter password to continue.".into();
+                        self.push_log("PASSWORD DETECTED — PLEASE ENTER IT IN THE BOX".into());
+                        self.password_error =
+                            Some("Password detected. Please enter it in the box.".into());
+                    } else {
+                        self.pw_verified_by_probe = true;
+                        if pw_hint == PwHint::Retry {
+                            self.push_log("WRONG PASSWORD — PLEASE TRY AGAIN".into());
+                            self.password_error =
+                                Some("Incorrect password. Please try again.".into());
+                        } else {
+                            self.push_log(
+                                "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED".into(),
+                            );
+                            self.password_error = Some(capitalize_first(&raw));
+                        }
+                        self.pw_anchor = Some(0);
+                        self.pw_cursor = self.password.len();
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn pick_archive(&mut self, cx: &mut Context<Self>) {
@@ -2219,6 +2236,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
 
     #[test]
     fn pw_error_classification() {
@@ -2275,5 +2293,76 @@ mod tests {
             PwHint::None
         );
         assert_eq!(classify_pw_error("no space left on device"), PwHint::None);
+    }
+
+    fn probe_report_for(archive: &str) -> ProbeReport {
+        ProbeReport {
+            archive: PathBuf::from(archive),
+            out_dir: PathBuf::from("/tmp/rzr-gui-probe-race-out"),
+            out_exists: false,
+            is_resume: false,
+            vols: vec![PathBuf::from(archive)],
+            total_size: 4096,
+            family_label: "ZIP".into(),
+            preflight_msg: String::new(),
+            resolved_unrar: None,
+        }
+    }
+
+    // Reproduces the probe race: if the user selects archive B while archive A's
+    // probe is still running, A's result must not land after B is selected.
+    // Otherwise the UI shows B selected but extraction runs against A and
+    // deletes A's volumes.
+    #[gpui::test]
+    fn stale_probe_result_does_not_overwrite_newer_selection(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| RzrApp::new(None, cx));
+        cx.run_until_parked();
+
+        // The user picks archive A, then picks B before A's probe finishes.
+        let epoch_a = window
+            .update(cx, |app, _, _| app.begin_probe(PathBuf::from("/tmp/a.zip")))
+            .unwrap();
+        let epoch_b = window
+            .update(cx, |app, _, _| app.begin_probe(PathBuf::from("/tmp/b.zip")))
+            .unwrap();
+        assert_eq!(epoch_a, 1);
+        assert_eq!(epoch_b, 2);
+
+        // A's (stale) probe result arrives after B has been selected.
+        window
+            .update(cx, |app, _, cx| {
+                app.on_probe_result(epoch_a, Ok(probe_report_for("/tmp/a.zip")), cx);
+            })
+            .unwrap();
+
+        // The stale result must be discarded: state must still reflect B with
+        // the probe pending, not A's report.
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    app.probe.is_none(),
+                    "stale probe result must not be applied"
+                );
+                assert_eq!(app.selected_archive, Some(PathBuf::from("/tmp/b.zip")));
+                assert!(app.stage == Stage::Probing, "stage must still be Probing");
+            })
+            .unwrap();
+
+        // B's (current) probe result arrives and must be applied.
+        window
+            .update(cx, |app, _, cx| {
+                app.on_probe_result(epoch_b, Ok(probe_report_for("/tmp/b.zip")), cx);
+            })
+            .unwrap();
+
+        window
+            .read_with(cx, |app, _| {
+                assert_eq!(
+                    app.probe.as_ref().map(|p| p.archive.clone()),
+                    Some(PathBuf::from("/tmp/b.zip"))
+                );
+                assert!(app.stage == Stage::Ready, "stage must be Ready");
+            })
+            .unwrap();
     }
 }
