@@ -1,6 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use gpui::{
     App, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, FontWeight,
     KeyDownEvent, MouseButton, PathPromptOptions, TitlebarOptions, Window, WindowBounds,
@@ -670,8 +670,8 @@ impl RzrApp {
         self.push_log("Extraction started".into());
         cx.notify();
 
-        let (tx, rx): (_, Receiver<ProgressEvent>) = bounded(128);
-        let (done_tx, done_rx) = bounded(1);
+        let (tx, mut rx): (_, Receiver<ProgressEvent>) = bounded(128);
+        let (done_tx, mut done_rx) = bounded(1);
         cx.background_spawn(async move {
             let res = rzr::extract_with_progress(&opts, Some(tx));
             let _ = done_tx.send(res);
@@ -680,121 +680,158 @@ impl RzrApp {
 
         cx.spawn(async move |this, cx| {
             loop {
-                while let Ok(ev) = rx.try_recv() {
-                    let _ = this.update(cx, |this, cx| {
-                        match ev {
-                            ProgressEvent::Progress {
-                                read_bytes,
-                                total_bytes,
-                                freed_bytes,
-                                speed_bps,
-                            } => {
-                                this.read_bytes = read_bytes;
-                                this.total_bytes = total_bytes.max(this.total_bytes);
-                                this.freed_bytes = freed_bytes;
-                                if speed_bps > 0.0 {
-                                    this.speed_bps = speed_bps;
-                                }
-                            }
-                            ProgressEvent::Log(line) => this.push_log(line),
-                        }
-                        cx.notify();
-                    });
-                }
-
-                if let Ok(res) = done_rx.try_recv() {
-                    while let Ok(ev) = rx.try_recv() {
-                        let _ = this.update(cx, |this, _| match ev {
-                            ProgressEvent::Progress {
-                                read_bytes,
-                                total_bytes,
-                                freed_bytes,
-                                speed_bps,
-                            } => {
-                                this.read_bytes = read_bytes;
-                                this.total_bytes = total_bytes.max(this.total_bytes);
-                                this.freed_bytes = freed_bytes;
-                                if speed_bps > 0.0 {
-                                    this.speed_bps = speed_bps;
-                                }
-                            }
-                            ProgressEvent::Log(line) => this.push_log(line),
-                        });
-                    }
-
-                    let _ = this.update(cx, |this, cx| {
-                        match res {
-                            Ok(sum) => {
-                                this.read_bytes = this.total_bytes;
-                                this.freed_bytes = if keep { 0 } else { this.total_bytes };
-                                this.stage = Stage::Done;
-                                let tail = if keep {
-                                    "Source archive kept."
-                                } else {
-                                    "Source archive deleted."
-                                };
-                                this.status_text =
-                                    if sum.files == 0 && sum.dirs == 0 && sum.bytes == 0 {
-                                        format!("Done! {tail}")
-                                    } else {
-                                        format!(
-                                            "Done: {} file(s), {} folder(s), {} written. {tail}",
-                                            sum.files,
-                                            sum.dirs,
-                                            fmt_bytes(sum.bytes)
-                                        )
-                                    };
-                                this.push_log(this.status_text.clone());
-                                this.summary = Some(sum);
-                            }
-                            Err(e) => {
-                                let msg = format!("{e:#}");
-                                let pw_hint = classify_pw_error(&msg);
-                                this.stage = Stage::Error;
-                                this.status_text = format!("Failed: {msg}");
-                                if pw_hint != PwHint::None {
-                                    this.show_password_modal = true;
-                                    this.password_focused = true;
-                                    if this.password.is_empty() {
-                                        this.push_log(
-                                            "PASSWORD DETECTED — PLEASE ENTER IT IN THE BOX"
-                                                .into(),
-                                        );
-                                        this.password_error = Some(
-                                            "Password detected. Please enter it in the box.".into(),
-                                        );
-                                    } else {
-                                        if pw_hint == PwHint::Retry {
-                                            this.push_log(
-                                                "WRONG PASSWORD — EXTRACTION STOPPED (ARCHIVE IS STILL INTACT)"
-                                                    .into(),
-                                            );
-                                        } else {
-                                            this.push_log(
-                                                "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED"
-                                                    .into(),
-                                            );
-                                        }
-                                        this.password_error = Some(capitalize_first(&msg));
-                                        this.pw_anchor = Some(0);
-                                        this.pw_cursor = this.password.len();
-                                    }
-                                } else {
-                                    this.push_log(format!("Error: {msg}"));
-                                }
-                            }
-                        }
-                        cx.notify();
-                    });
+                let mut cont = true;
+                let updated = this.update(cx, |this, cx| {
+                    cont = this.poll_extraction(&mut rx, &mut done_rx, keep, cx);
+                });
+                // If the entity is gone the window has been closed; stop once
+                // the worker reports a result or disconnects so the task does
+                // not outlive it.
+                if updated.is_err()
+                    && matches!(done_rx.try_recv(), Ok(_) | Err(TryRecvError::Disconnected))
+                {
                     break;
                 }
-
+                if !cont {
+                    break;
+                }
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
             }
         })
         .detach();
+    }
+
+    fn apply_progress_event(&mut self, ev: ProgressEvent) {
+        match ev {
+            ProgressEvent::Progress {
+                read_bytes,
+                total_bytes,
+                freed_bytes,
+                speed_bps,
+            } => {
+                self.read_bytes = read_bytes;
+                self.total_bytes = total_bytes.max(self.total_bytes);
+                self.freed_bytes = freed_bytes;
+                if speed_bps > 0.0 {
+                    self.speed_bps = speed_bps;
+                }
+            }
+            ProgressEvent::Log(line) => self.push_log(line),
+        }
+    }
+
+    /// One tick of the extraction poll loop. Drains pending progress events,
+    /// then checks the worker's result channel. Returns false when the loop
+    /// should stop because the worker is done.
+    fn poll_extraction(
+        &mut self,
+        progress_rx: &mut Receiver<ProgressEvent>,
+        done_rx: &mut Receiver<anyhow::Result<Summary>>,
+        keep: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        while let Ok(ev) = progress_rx.try_recv() {
+            self.apply_progress_event(ev);
+            cx.notify();
+        }
+
+        match done_rx.try_recv() {
+            Ok(res) => {
+                // Drain progress that arrived alongside the result so the
+                // final state reflects every event the worker sent.
+                while let Ok(ev) = progress_rx.try_recv() {
+                    self.apply_progress_event(ev);
+                }
+                self.on_extraction_result(res, keep, cx);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                // The worker died without reporting (e.g. it panicked). Stop
+                // polling and surface an error; otherwise the loop would spin
+                // and the UI would stay on "Extracting..." forever.
+                while let Ok(ev) = progress_rx.try_recv() {
+                    self.apply_progress_event(ev);
+                }
+                self.on_worker_died(cx);
+                false
+            }
+        }
+    }
+
+    fn on_worker_died(&mut self, cx: &mut Context<Self>) {
+        self.stage = Stage::Error;
+        self.status_text =
+            "Failed: the extraction worker stopped unexpectedly. Retry to continue; interrupted runs can resume from their journal.".into();
+        self.push_log(self.status_text.clone());
+        cx.notify();
+    }
+
+    fn on_extraction_result(
+        &mut self,
+        res: anyhow::Result<Summary>,
+        keep: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(sum) => {
+                self.read_bytes = self.total_bytes;
+                self.freed_bytes = if keep { 0 } else { self.total_bytes };
+                self.stage = Stage::Done;
+                let tail = if keep {
+                    "Source archive kept."
+                } else {
+                    "Source archive deleted."
+                };
+                self.status_text = if sum.files == 0 && sum.dirs == 0 && sum.bytes == 0 {
+                    format!("Done! {tail}")
+                } else {
+                    format!(
+                        "Done: {} file(s), {} folder(s), {} written. {tail}",
+                        sum.files,
+                        sum.dirs,
+                        fmt_bytes(sum.bytes)
+                    )
+                };
+                self.push_log(self.status_text.clone());
+                self.summary = Some(sum);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let pw_hint = classify_pw_error(&msg);
+                self.stage = Stage::Error;
+                self.status_text = format!("Failed: {msg}");
+                if pw_hint != PwHint::None {
+                    self.show_password_modal = true;
+                    self.password_focused = true;
+                    if self.password.is_empty() {
+                        self.push_log("PASSWORD DETECTED — PLEASE ENTER IT IN THE BOX".into());
+                        self.password_error =
+                            Some("Password detected. Please enter it in the box.".into());
+                    } else {
+                        if pw_hint == PwHint::Retry {
+                            self.push_log(
+                                "WRONG PASSWORD — EXTRACTION STOPPED (ARCHIVE IS STILL INTACT)"
+                                    .into(),
+                            );
+                        } else {
+                            self.push_log(
+                                "VERIFICATION FAILED: THE PASSWORD MAY BE INCORRECT, OR THE ARCHIVE MAY BE CORRUPTED"
+                                    .into(),
+                            );
+                        }
+                        self.password_error = Some(capitalize_first(&msg));
+                        self.pw_anchor = Some(0);
+                        self.pw_cursor = self.password.len();
+                    }
+                } else {
+                    self.push_log(format!("Error: {msg}"));
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2362,6 +2399,83 @@ mod tests {
                     Some(PathBuf::from("/tmp/b.zip"))
                 );
                 assert!(app.stage == Stage::Ready, "stage must be Ready");
+            })
+            .unwrap();
+    }
+
+    // The extraction poll loop must stop and surface an error when the worker
+    // dies without reporting (e.g. it panicked). Otherwise the UI stays on
+    // "Extracting..." forever while the loop spins on a dead channel.
+    #[gpui::test]
+    fn poll_loop_surfaces_worker_death_instead_of_wedging(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| RzrApp::new(None, cx));
+        cx.run_until_parked();
+
+        let (progress_tx, mut progress_rx): (_, Receiver<ProgressEvent>) = bounded(128);
+        let (done_tx, mut done_rx) = bounded::<anyhow::Result<Summary>>(1);
+        drop(progress_tx);
+        drop(done_tx); // worker dies without reporting
+
+        let cont = window
+            .update(cx, |app, _, cx| {
+                app.stage = Stage::Extracting;
+                app.poll_extraction(&mut progress_rx, &mut done_rx, false, cx)
+            })
+            .unwrap();
+        assert!(
+            !cont,
+            "the poll loop must stop when the worker channel disconnects"
+        );
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    app.stage == Stage::Error,
+                    "stage must be Error after worker death, not stuck on Extracting"
+                );
+                assert!(
+                    app.status_text.contains("worker"),
+                    "status must mention the worker failure"
+                );
+            })
+            .unwrap();
+    }
+
+    // Guard for the poll-loop refactor: a result reported by the worker must
+    // still be applied and stop the loop.
+    #[gpui::test]
+    fn poll_loop_applies_worker_result_and_stops(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| RzrApp::new(None, cx));
+        cx.run_until_parked();
+
+        let (progress_tx, mut progress_rx): (_, Receiver<ProgressEvent>) = bounded(128);
+        let (done_tx, mut done_rx) = bounded::<anyhow::Result<Summary>>(1);
+        progress_tx
+            .send(ProgressEvent::Progress {
+                read_bytes: 10,
+                total_bytes: 100,
+                freed_bytes: 5,
+                speed_bps: 0.0,
+            })
+            .unwrap();
+        done_tx.send(Ok(Summary::default())).unwrap();
+        drop(progress_tx);
+        drop(done_tx);
+
+        let cont = window
+            .update(cx, |app, _, cx| {
+                app.stage = Stage::Extracting;
+                app.poll_extraction(&mut progress_rx, &mut done_rx, false, cx)
+            })
+            .unwrap();
+        assert!(!cont, "the poll loop must stop once the worker reports");
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.stage == Stage::Done, "stage must be Done");
+                assert!(app.summary.is_some(), "summary must be stored");
+                assert!(
+                    app.freed_bytes == 100,
+                    "progress event must feed the final state"
+                );
             })
             .unwrap();
     }
