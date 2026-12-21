@@ -251,6 +251,9 @@ pub fn extract_forward(
                 cur_meta: None,
             };
             journal::save(jp, &j)?;
+            // The checkpoint is durable: everything before global_pos() may now be
+            // punched, so release the clamp up to that point.
+            rdr.mark_checkpoint_durable(rdr.global_pos());
         }
 
         let mut sig = [0u8; 4];
@@ -970,6 +973,11 @@ fn read_data_forward(
         // Mark the journal non-resumable BEFORE any chunk inside this entry can be punched.
         if let Some(c) = ck.as_mut() {
             c.resumable = false;
+            // Resume is no longer possible, so the safe-to-free watermark no longer
+            // applies. Release it: a stale watermark from earlier stored-entry
+            // checkpoints would otherwise clamp every later punch and freeze
+            // reclamation for the rest of the archive.
+            rdr.release_punch_clamp();
             let j = Journal::DestructiveStarted {
                 vol_paths: c.vol_paths.to_vec(),
                 vol_sizes: c.vol_sizes.to_vec(),
@@ -1066,6 +1074,9 @@ fn pump_stored_direct_resumable(
                 cur_meta: Some(meta.clone()),
             };
             journal::save(c.path, &j)?;
+            // The checkpoint is durable: everything before global_pos() may now be
+            // punched, so release the clamp up to that point.
+            rdr.mark_checkpoint_durable(rdr.global_pos());
         }
 
         let avail = rdr.fill_buf()?;
@@ -2106,6 +2117,252 @@ mod tests {
             extract_reverse(&mut rvs, entries, 0, &jp, &vp, &[sz], &out, None, false).unwrap();
         assert_eq!(sum.files, 1);
         assert_eq!(fs::read(out.join("d/cfg")).unwrap(), new);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // Regression test for the forward-ZIP punch/checkpoint drift: when an entry's data
+    // ends a few bytes before a chunk boundary, the read that fetches the next signature
+    // crosses the boundary, and the refill used to punch the just-exhausted chunk in full.
+    // That freed up to a whole chunk of entry tail the last journal checkpoint did not
+    // cover yet; a crash after the punch made every resume read punched zeros and fail
+    // with a CRC mismatch. The punch must stay clamped to the safe-to-free watermark,
+    // i.e. the offset of the last durable checkpoint.
+    #[test]
+    fn forward_zip_crossing_punch_keeps_uncheckpointed_tail() {
+        let base = std::env::temp_dir().join(format!("rzr_zip_punch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let chunk = 64 * 1024u64;
+        let name = b"big.bin";
+        // Entry data ends 3 bytes before the second chunk boundary:
+        // 37 (local header) + 131032 = 131069 = 2 * 64 KiB - 3.
+        let data = vec![0xABu8; (2 * chunk - 40) as usize];
+        let crc = crc32fast::hash(&data);
+        let zp = base.join("big.zip");
+        {
+            let mut f = File::create(&zp).unwrap();
+            let mut lh = Vec::new();
+            lh.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+            lh.extend_from_slice(&20u16.to_le_bytes());
+            lh.extend_from_slice(&0x800u16.to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&crc.to_le_bytes());
+            lh.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            lh.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(name);
+            f.write_all(&lh).unwrap();
+            f.write_all(&data).unwrap();
+
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&SIG_CD.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x800u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+            cd.extend_from_slice(name);
+            let cd_off = 37 + data.len() as u32;
+            f.write_all(&cd).unwrap();
+            f.write_all(&SIG_EOCD.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&(cd.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(&cd_off.to_le_bytes()).unwrap();
+            f.write_all(&0u16.to_le_bytes()).unwrap();
+        }
+        let original = fs::read(&zp).unwrap();
+        let sz = original.len() as u64;
+        assert_eq!(37 + data.len() as u64, 2 * chunk - 3);
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let jp = journal::journal_path(&base, "big");
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let mut rdr = VolumeReader::new(vec![zp.clone()], chunk as usize, true, sz, false);
+        extract_forward(&mut rdr, &out, None, false, Some(&jp), &vp, &vs, None, None)
+            .expect("extraction should reach the central directory");
+        rdr.sync_reclaimed().unwrap();
+
+        assert_eq!(fs::read(out.join("big.bin")).unwrap(), data);
+
+        // The mid-entry checkpoint landed at the first chunk boundary.
+        match journal::load(&jp).unwrap().unwrap() {
+            Journal::ForwardZip {
+                archive_freed_to,
+                entry_written,
+                ..
+            } => {
+                assert_eq!(archive_freed_to, chunk);
+                assert_eq!(entry_written, chunk - 37);
+            }
+            other => panic!("unexpected journal: {other:?}"),
+        }
+
+        // Everything up to the checkpoint was reclaimed, but the entry tail between the
+        // checkpoint and the end of the entry survived the boundary-crossing punch.
+        let arch = fs::read(&zp).unwrap();
+        assert!(arch[..chunk as usize].iter().all(|&b| b == 0));
+        assert_eq!(&arch[chunk as usize..], &original[chunk as usize..]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // A stored entry followed by a compressed entry turns the journal non-resumable
+    // (DestructiveStarted). From that point on the safe-to-free watermark must be
+    // released: a stale watermark from the stored entry's last checkpoint would clamp
+    // every later punch and freeze reclamation for the rest of the archive.
+    #[test]
+    fn forward_zip_reclaim_continues_after_non_resumable_entry() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        let base = std::env::temp_dir().join(format!("rzr_zip_mixed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let pa = vec![0xABu8; 200 * 1024];
+        let pb: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&pb).unwrap();
+        let pb_def = enc.finish().unwrap();
+        let pc = vec![0xCDu8; 200 * 1024];
+
+        let zp = base.join("mixed.zip");
+        let a_data_off: u64;
+        let b_data_off: u64;
+        {
+            let mut f = File::create(&zp).unwrap();
+            let mut cd = Vec::new();
+            let write_ent = |f: &mut File,
+                             cd: &mut Vec<u8>,
+                             name: &[u8],
+                             method: u16,
+                             crc: u32,
+                             csize: u32,
+                             usize_: u32,
+                             data: &[u8]| {
+                let off = f.stream_position().unwrap() as u32;
+                let mut lh = Vec::new();
+                lh.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+                lh.extend_from_slice(&20u16.to_le_bytes());
+                lh.extend_from_slice(&0x800u16.to_le_bytes());
+                lh.extend_from_slice(&method.to_le_bytes());
+                lh.extend_from_slice(&0u32.to_le_bytes());
+                lh.extend_from_slice(&crc.to_le_bytes());
+                lh.extend_from_slice(&csize.to_le_bytes());
+                lh.extend_from_slice(&usize_.to_le_bytes());
+                lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                lh.extend_from_slice(&0u16.to_le_bytes());
+                lh.extend_from_slice(name);
+                f.write_all(&lh).unwrap();
+                f.write_all(data).unwrap();
+
+                cd.extend_from_slice(&SIG_CD.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0x800u16.to_le_bytes());
+                cd.extend_from_slice(&method.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&csize.to_le_bytes());
+                cd.extend_from_slice(&usize_.to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&off.to_le_bytes());
+                cd.extend_from_slice(name);
+            };
+            write_ent(
+                &mut f,
+                &mut cd,
+                b"a.bin",
+                0,
+                crc32fast::hash(&pa),
+                pa.len() as u32,
+                pa.len() as u32,
+                &pa,
+            );
+            a_data_off = f.stream_position().unwrap() as u64 - pa.len() as u64;
+            write_ent(
+                &mut f,
+                &mut cd,
+                b"b.bin",
+                8,
+                crc32fast::hash(&pb),
+                pb_def.len() as u32,
+                pb.len() as u32,
+                &pb_def,
+            );
+            b_data_off = f.stream_position().unwrap() as u64 - pb_def.len() as u64;
+            write_ent(
+                &mut f,
+                &mut cd,
+                b"c.bin",
+                0,
+                crc32fast::hash(&pc),
+                pc.len() as u32,
+                pc.len() as u32,
+                &pc,
+            );
+            let cd_off = f.stream_position().unwrap() as u32;
+            f.write_all(&cd).unwrap();
+            f.write_all(&SIG_EOCD.to_le_bytes()).unwrap();
+            f.write_all(&0u32.to_le_bytes()).unwrap();
+            f.write_all(&3u16.to_le_bytes()).unwrap();
+            f.write_all(&3u16.to_le_bytes()).unwrap();
+            f.write_all(&(cd.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(&cd_off.to_le_bytes()).unwrap();
+            f.write_all(&0u16.to_le_bytes()).unwrap();
+        }
+        let original = fs::read(&zp).unwrap();
+        let sz = original.len() as u64;
+
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let jp = journal::journal_path(&base, "mixed");
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let mut rdr = VolumeReader::new(vec![zp.clone()], 64 * 1024, true, sz, false);
+        extract_forward(&mut rdr, &out, None, false, Some(&jp), &vp, &vs, None, None)
+            .expect("extraction should reach the central directory");
+        rdr.sync_reclaimed().unwrap();
+
+        assert_eq!(fs::read(out.join("a.bin")).unwrap(), pa);
+        assert_eq!(fs::read(out.join("b.bin")).unwrap(), pb);
+        assert_eq!(fs::read(out.join("c.bin")).unwrap(), pc);
+
+        // The stored entry's data was reclaimed, and so was the compressed entry's:
+        // releasing the watermark at the DestructiveStarted transition keeps punches
+        // flowing for the rest of the archive.
+        let arch = fs::read(&zp).unwrap();
+        let a_end = a_data_off + pa.len() as u64;
+        assert!(
+            arch[a_data_off as usize..a_end as usize]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let b_end = b_data_off + pb_def.len() as u64;
+        assert!(
+            arch[b_data_off as usize..b_end as usize]
+                .iter()
+                .all(|&b| b == 0)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

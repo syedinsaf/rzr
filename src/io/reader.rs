@@ -329,6 +329,11 @@ pub struct VolumeReader {
     file_off: u64,
     /// Everything before this offset of the current file has already been freed.
     freed_to: u64,
+    /// Safe-to-free watermark (global offset): archive bytes before it are covered by a
+    /// durable journal checkpoint, so freeing them can never break resume. Punches are
+    /// clamped to it and it advances only after a checkpoint is saved. `u64::MAX` means
+    /// no checkpointing is in progress (e.g. non-resumable streams), so nothing is clamped.
+    safe_to_free: u64,
     mode: Mode,
     pub freed_total: u64,
     vols_deleted: usize,
@@ -383,6 +388,7 @@ impl VolumeReader {
             len: 0,
             file_off: 0,
             freed_to: 0,
+            safe_to_free: u64::MAX,
             mode: if allow_punch {
                 Mode::Punch
             } else {
@@ -436,6 +442,7 @@ impl VolumeReader {
             len: 0,
             file_off: 0,
             freed_to: 0,
+            safe_to_free: u64::MAX,
             mode: Mode::Keep,
             freed_total: 0,
             vols_deleted: 0,
@@ -516,6 +523,7 @@ impl VolumeReader {
             len: 0,
             file_off: local_off,
             freed_to: local_off,
+            safe_to_free: resume_global_off,
             mode: if allow_punch {
                 Mode::Punch
             } else {
@@ -596,6 +604,24 @@ impl VolumeReader {
         Ok(())
     }
 
+    /// Record that a journal checkpoint covering everything before `global_off` is now durable.
+    /// The safe-to-free watermark advances to it, which releases the clamp on punches for that
+    /// range. Until then, punches are clamped to the previous watermark so a crash can never
+    /// leave the archive freed past what the journal records (resume would then read punched
+    /// bytes). Callers must invoke this only after the checkpoint save succeeded.
+    pub fn mark_checkpoint_durable(&mut self, global_off: u64) {
+        self.safe_to_free = global_off;
+    }
+
+    /// Reset the safe-to-free watermark to "no checkpointing in progress", which releases
+    /// the clamp on punches. Call when the stream becomes non-resumable (a destructive
+    /// journal marker was written and resume is no longer possible): without this, a stale
+    /// watermark from earlier checkpoints would clamp every later punch and freeze
+    /// reclamation for the rest of the archive.
+    pub fn release_punch_clamp(&mut self) {
+        self.safe_to_free = u64::MAX;
+    }
+
     /// True while nothing has been freed or deleted yet, i.e. the archive can still be re-extracted.
     pub fn untouched(&self) -> bool {
         !self.has_reclaimed && self.freed_total == 0 && self.vols_deleted == 0
@@ -674,13 +700,28 @@ impl VolumeReader {
             if end <= start {
                 return Ok(());
             }
+            // Clamp the punch to the safe-to-free watermark, like refill_async: bytes the
+            // last journal checkpoint has not covered must survive a crash so resume can
+            // re-read them. A fully clamped punch keeps the backlog un-punched and retries
+            // once the watermark advances. Shift mode is left unclamped because shifting
+            // rewrites the file head and invalidates journal offsets regardless.
+            let punch_end = if self.mode == Mode::Punch {
+                let clamp = self.read_total.saturating_sub(self.safe_to_free);
+                end.saturating_sub(clamp)
+            } else {
+                end
+            };
+            if punch_end <= start {
+                return Ok(());
+            }
             self.notify_first_reclaim()?;
             let file = &mut self.cur.as_mut().unwrap().1;
             match self.mode {
                 Mode::Punch => {
-                    match punch_hole_range(file, &mut self.sparse_marked, start, end - start) {
+                    match punch_hole_range(file, &mut self.sparse_marked, start, punch_end - start)
+                    {
                         Ok(punched_end) => {
-                            let actual_end = punched_end.unwrap_or(end);
+                            let actual_end = punched_end.unwrap_or(punch_end);
                             if actual_end > start {
                                 self.freed_to = actual_end;
                                 self.freed_total += actual_end - start;
@@ -722,23 +763,32 @@ impl VolumeReader {
             let vol_idx = self.async_cur_vol.unwrap();
             let off_start = self.freed_to;
             let off_end = self.file_off;
-            let sent_punch = if self.mode != Mode::Keep && off_end > off_start {
+            // Clamp the punch to the safe-to-free watermark: bytes the last journal
+            // checkpoint has not covered yet must survive a crash so resume can re-read
+            // them. In the streaming loop the watermark equals the punch end, so this
+            // only bites for reads that cross a chunk boundary between checkpoints.
+            let clamp = self.read_total.saturating_sub(self.safe_to_free);
+            let punch_end = off_end.saturating_sub(clamp);
+            let sent_punch = if self.mode != Mode::Keep && punch_end > off_start {
                 self.notify_first_reclaim()?;
                 if let Some(ref aio) = self.async_io {
                     aio.send(IoCmd::Punch {
                         buf: old_buf,
                         vol_idx,
                         off_start,
-                        off_end,
+                        off_end: punch_end,
                     })?;
-                    self.freed_to = off_end;
-                    self.freed_total += off_end - off_start;
+                    self.freed_to = punch_end;
+                    self.freed_total += punch_end - off_start;
                 }
                 true
             } else {
                 if let Some(ref aio) = self.async_io {
                     aio.send(IoCmd::ReturnBuf(old_buf))?;
                 }
+                // Fully clamped (or nothing consumed): no punch sent. If clamped,
+                // freed_to keeps the un-punched backlog so a later punch covers it
+                // once the watermark advances.
                 false
             };
 
@@ -812,7 +862,9 @@ impl VolumeReader {
                     self.async_cur_vol = Some(vol_idx);
                     self.next_vol = self.next_vol.max(vol_idx + 1);
                     self.file_off = off_end;
-                    self.freed_to = off_start;
+                    // Keep any clamped punch backlog (freed_to below off_start) so the
+                    // next punch covers it once the watermark advances.
+                    self.freed_to = off_start.min(self.freed_to);
                     self.read_total += len as u64;
                     if let Some(ref aio) = self.async_io {
                         self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
