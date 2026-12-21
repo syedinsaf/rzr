@@ -209,7 +209,6 @@ fn verify_rar_password(
 
     let mut child = Command::new(unrar)
         .arg("p")
-        .arg("-inul")
         .arg(format!("-p{pw}"))
         .arg("-y")
         .arg(main)
@@ -219,15 +218,30 @@ fn verify_rar_password(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("could not start '{}'", unrar.display()))?;
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut probe = [0u8; 1];
-        let _ = stdout.read(&mut probe);
-    }
+    // Read the first decrypted byte. A byte means the password was accepted
+    // and unrar started producing output; EOF without a byte means the probe
+    // failed before producing any. Deliberately no -inul here: it suppresses
+    // unrar's error messages and would hide the real failure.
+    let probe = if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 1];
+        stdout.read(&mut buf)
+    } else {
+        Ok(0)
+    };
     let _ = child.kill();
     let out = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.contains("Incorrect password") {
         bail!("incorrect password");
+    }
+    // A failed probe must surface the real reason (corrupt data, missing
+    // volume, unreadable archive) instead of a false Ok.
+    if !matches!(probe, Ok(1)) {
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("unrar password probe failed ({})", out.status);
+        }
+        bail!("unrar password probe failed: {msg}");
     }
     Ok(())
 }
@@ -687,5 +701,87 @@ Flags: split before
 
         // Success is success.
         assert!(classify_unrar_test_result(true, "No errors", "").is_ok());
+    }
+
+    // The >64 MiB probe streams one decrypted byte via `unrar p`. It must
+    // surface real failures (corrupt data, unreadable archive) instead of a
+    // false Ok, and still classify a wrong password as such. A fake `unrar`
+    // mimics the real one: `-inul` suppresses all stderr messages, the exit
+    // code is the real one, and a correct password produces stdout bytes.
+    #[cfg(unix)]
+    #[test]
+    fn large_entry_password_probe_surfaces_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rzr_rar_probe_{}_large", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let script = dir.join("fake_unrar.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+INUL=0
+PW=""
+for a in "$@"; do
+  case "$a" in
+    -inul) INUL=1;;
+    -p*) PW="${a#-p}";;
+  esac
+done
+case "$PW" in
+  *wrong*)
+    if [ "$INUL" -eq 0 ]; then echo "Incorrect password for archive" >&2; fi
+    exit 11;;
+  *corrupt*)
+    if [ "$INUL" -eq 0 ]; then echo "Checksum error in payload.bin" >&2; fi
+    exit 13;;
+  *)
+    printf 'DECRYPTEDDATA'
+    sleep 1
+    exit 0;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let main = dir.join("archive.rar");
+        std::fs::write(&main, b"placeholder").unwrap();
+
+        // Above 64 MiB selects the streaming probe path.
+        let big = 100 * 1024 * 1024;
+
+        // A corrupt archive is a non-password failure. It must surface the
+        // real reason, not return a false Ok and not blame the password.
+        let res = verify_rar_password(&script, &main, "corrupt", "payload.bin", big);
+        assert!(
+            res.is_err(),
+            "corrupt archive must not return a false Ok from the >64 MiB probe"
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("Checksum error"),
+            "the real failure must surface: {msg}"
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("incorrect password"),
+            "a corrupt archive must not be blamed on the password: {msg}"
+        );
+
+        // A wrong password must still be classified as a password error.
+        let res = verify_rar_password(&script, &main, "wrong", "payload.bin", big);
+        assert!(res.is_err(), "wrong password must fail the probe");
+        assert_eq!(format!("{:#}", res.unwrap_err()), "incorrect password");
+
+        // A correct password on a readable archive must pass.
+        assert!(
+            verify_rar_password(&script, &main, "good", "payload.bin", big).is_ok(),
+            "correct password must pass the probe"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
