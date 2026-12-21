@@ -16,7 +16,7 @@ use crossbeam_channel::Sender;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -101,6 +101,26 @@ struct UnrarGuard {
 }
 
 impl UnrarGuard {
+    /// Wait for unrar to exit after a normal run. Returns an error instead of
+    /// panicking if the child is already gone (disarmed or reaped).
+    fn wait(&mut self) -> Result<ExitStatus> {
+        let Some(child) = self.child.as_mut() else {
+            bail!("unrar child already reaped");
+        };
+        let status = child.wait()?;
+        Ok(status)
+    }
+
+    /// Kill unrar so it stops extracting at once. The child stays in place:
+    /// the normal-path wait() or the Drop guard reaps it. Killing a child
+    /// that already exited, or a disarmed guard, is a no-op.
+    fn kill(&mut self) -> Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            child.kill()?;
+        }
+        Ok(())
+    }
+
     fn disarm(&mut self) {
         self.child = None;
     }
@@ -115,19 +135,6 @@ impl Drop for UnrarGuard {
             let _ = c.kill();
             let _ = c.wait();
         }
-    }
-}
-
-impl std::ops::Deref for UnrarGuard {
-    type Target = Child;
-    fn deref(&self) -> &Child {
-        self.child.as_ref().expect("unrar child already reaped")
-    }
-}
-
-impl std::ops::DerefMut for UnrarGuard {
-    fn deref_mut(&mut self) -> &mut Child {
-        self.child.as_mut().expect("unrar child already reaped")
     }
 }
 
@@ -895,5 +902,154 @@ esac
             !Path::new(&format!("/proc/{pid}")).exists(),
             "unrar child (pid {pid}) must be killed and reaped when run_multivol returns early, but it is still running"
         );
+    }
+
+    // run_streamed's early-exit path (a stdout read error) drops the guard
+    // without disarming it. That drop must kill and reap the unrar child and
+    // flip the feeder's stop flag, so nothing keeps extracting or punching
+    // after the error is reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrar_guard_kills_and_stops_feeder_on_early_drop() {
+        let dir = std::env::temp_dir().join(format!("rzr_rar_guard_{}.d", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("unrar.pid");
+        let fake = dir.join("fake-unrar.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$$\" > {}\nexec sleep 10\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = Command::new(fake.as_path()).spawn().unwrap();
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let guard = UnrarGuard {
+            child: Some(child),
+            stop_feed: Some(Arc::clone(&stop_feed)),
+        };
+
+        // Give the script a moment to write its pid, then simulate the early
+        // return: the guard drops without disarm().
+        for _ in 0..200 {
+            if pidfile.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("fake unrar wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid is a number");
+        drop(guard);
+
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the unrar child (pid {pid}) must be killed and reaped when the guard drops early, but it is still running"
+        );
+        assert!(
+            stop_feed.load(Ordering::Acquire),
+            "dropping the guard must flip the feeder stop flag"
+        );
+    }
+
+    // The guard's Deref used to panic ("unrar child already reaped") if a
+    // method was called after disarm(). Explicit methods must degrade
+    // gracefully instead: wait errors, kill is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn unrar_guard_methods_after_disarm_do_not_panic() {
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let mut guard = UnrarGuard {
+            child: Some(child),
+            stop_feed: None,
+        };
+        let status = guard.wait().unwrap();
+        assert!(status.success());
+        guard.disarm();
+
+        assert!(
+            guard.wait().is_err(),
+            "wait on a disarmed guard must return an error, not panic"
+        );
+        assert!(
+            guard.kill().is_ok(),
+            "kill on a disarmed guard must be a no-op, not a panic"
+        );
+    }
+
+    // A wrong password must stop unrar quickly, reap it, and leave the
+    // archive untouched. Exercises run_streamed end to end with the child
+    // and the feeder thread alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_streamed_kills_unrar_and_keeps_archive_on_wrong_password() {
+        let dir = std::env::temp_dir().join(format!("rzr_rar_streamed_{}.d", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("unrar.pid");
+        let fake = dir.join("fake-unrar.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$$\" > {}\necho \"Incorrect password for payload.bin\" >&2\nsleep 0.5\necho \"extracting\"\nexec sleep 10\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let vol = dir.join("archive.rar");
+        let data = vec![7u8; 4096];
+        std::fs::write(&vol, &data).unwrap();
+        let vols = vec![vol.clone()];
+        let out = dir.join("out");
+        let opts = RarOpts {
+            unrar: &fake,
+            style: Style::RarOld,
+            main: &vol,
+            vols: &vols,
+            out: &out,
+            chunk: 1 << 20,
+            allow_punch: false,
+            keep: false,
+            total_size: data.len() as u64,
+            password: Some("wrong"),
+            verbose: false,
+            progress_tx: None,
+        };
+
+        let res = run_streamed(&opts);
+        assert!(res.is_err(), "a wrong password must fail run_streamed");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("incorrect password"),
+            "the failure must be classified as a wrong password: {msg}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("fake unrar wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid is a number");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the unrar child (pid {pid}) must be killed and reaped, but it is still running"
+        );
+        assert!(
+            std::fs::read(&vol).is_ok_and(|kept| kept == data),
+            "the archive must be byte-identical after a wrong password"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
