@@ -230,6 +230,7 @@ enum Stage {
     Probing,
     Ready,
     ConfirmDelete,
+    ConfirmUnrecoverable,
     Extracting,
     Done,
     Error,
@@ -478,6 +479,7 @@ impl RzrApp {
             self.show_password_modal = false;
             self.pw_verified_by_probe = false;
             self.password_error = None;
+            self.allow_unrecoverable = false;
         }
         self.selected_archive = Some(path.clone());
         self.probe = None;
@@ -543,7 +545,7 @@ impl RzrApp {
                 self.total_bytes = report.total_size;
                 self.status_text = report.preflight_msg.replace(
                     "pass --allow-unrecoverable or -k/--keep",
-                    "enable Unrecoverable or Keep Archive",
+                    "confirm Unrecoverable at extraction time, or use Keep Archive",
                 );
                 self.push_log(format!(
                     "Detected {} ({}, {} volume(s))",
@@ -563,6 +565,8 @@ impl RzrApp {
                         );
                     }
                 }
+                // A fresh probe clears any unrecoverable grant from an earlier run.
+                self.allow_unrecoverable = false;
                 self.probe = Some(report);
                 self.show_password_modal = false;
                 self.password_error = None;
@@ -632,10 +636,38 @@ impl RzrApp {
         .detach();
     }
 
+    fn unrecoverable_gate_needed(&self) -> bool {
+        !self.keep
+            && !self.allow_unrecoverable
+            && self
+                .probe
+                .as_ref()
+                .is_some_and(|p| !p.is_resume && p.preflight_msg.contains("non-resumable"))
+    }
+
+    fn proceed_unrecoverable(&mut self, cx: &mut Context<Self>) {
+        self.allow_unrecoverable = true;
+        self.push_log(
+            "Unrecoverable override granted interactively (Proceed anyway); the archive will be freed without resume support.".into(),
+        );
+        self.start_extraction(cx);
+    }
+
     fn start_extraction(&mut self, cx: &mut Context<Self>) {
         let Some(ref probe) = self.probe else {
             return;
         };
+        // A generic Start/Confirm click must not free a non-resumable archive.
+        // Route to the dedicated unrecoverable confirmation first unless the
+        // override was already granted interactively for this run.
+        if self.unrecoverable_gate_needed() {
+            self.stage = Stage::ConfirmUnrecoverable;
+            self.status_text =
+                "NON-RESUMABLE archive: freed blocks cannot be restored if interrupted.".into();
+            self.push_log(format!("Unrecoverable reason: {}", probe.preflight_msg));
+            cx.notify();
+            return;
+        }
         let archive = probe.archive.clone();
         let total = probe.total_size;
         let opts = ExtractOptions {
@@ -1069,7 +1101,7 @@ impl Render for RzrApp {
 
         let status_color = match self.stage {
             Stage::Error => danger_red,
-            Stage::ConfirmDelete => warn_amber,
+            Stage::ConfirmDelete | Stage::ConfirmUnrecoverable => warn_amber,
             Stage::Done => accent,
             _ => text_main,
         };
@@ -1092,12 +1124,11 @@ impl Render for RzrApp {
 
         let out_dir_for_open = self.probe.as_ref().map(|p| p.out_dir.clone());
         let can_verify = self.selected_archive.is_some() && !busy;
-        let unrec_blocked = !self.keep
-            && !self.allow_unrecoverable
+        let unrec_needed = !self.keep
             && self
                 .probe
                 .as_ref()
-                .is_some_and(|p| p.preflight_msg.contains("non-resumable"));
+                .is_some_and(|p| !p.is_resume && p.preflight_msg.contains("non-resumable"));
 
         div()
             .id("rzr-root")
@@ -1435,56 +1466,6 @@ impl Render for RzrApp {
                                         "Replace: OFF"
                                     }),
                             )
-                            .child(
-                                div()
-                                    .id("unrec-btn")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_sm()
-                                    .bg(if self.keep {
-                                        card_alt
-                                    } else if self.allow_unrecoverable {
-                                        rgb(0x382A14)
-                                    } else if unrec_blocked {
-                                        rgb(0x261D10)
-                                    } else {
-                                        card_alt
-                                    })
-                                    .border_1()
-                                    .border_color(if self.keep {
-                                        border_col
-                                    } else if self.allow_unrecoverable || unrec_blocked {
-                                        warn_amber
-                                    } else {
-                                        border_col
-                                    })
-                                    .text_xs()
-                                    .text_color(if self.keep {
-                                        rgb(0x4F5B68)
-                                    } else {
-                                        text_main
-                                    })
-                                    .when(!self.keep, |d| d.cursor_pointer())
-                                    .on_hover(cx.listener(|this, &hovered, _, cx| {
-                                        let msg = if this.keep {
-                                            "Unrecoverable: not needed while Keep Archive is ON (source archive is kept intact)."
-                                        } else {
-                                            "Unrecoverable (Default: OFF): protects non-resumable formats (.tar.gz, solid .7z, .rar) from source deletion. Turn ON to delete anyway."
-                                        };
-                                        this.set_hint(hovered, msg, cx);
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.stage != Stage::Extracting && !this.keep {
-                                            this.allow_unrecoverable = !this.allow_unrecoverable;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(if self.allow_unrecoverable {
-                                        "Unrecoverable: ON"
-                                    } else {
-                                        "Unrecoverable: OFF"
-                                    }),
-                            )
                             .when(cfg!(target_os = "windows"), |row| {
                                 row.child(
                                     div()
@@ -1788,8 +1769,8 @@ impl Render for RzrApp {
                             .text_color(if self.keep { accent } else { warn_amber })
                             .child(if self.keep {
                                 "Keep mode enabled: source archive will remain intact."
-                            } else if unrec_blocked {
-                                "Non-resumable archive: turn ON 'Unrecoverable' or 'Keep Archive' to extract."
+                            } else if unrec_needed {
+                                "Non-resumable archive: extraction requires a separate unrecoverable confirmation."
                             } else {
                                 "Source archive is DESTROYED during extraction."
                             }),
@@ -1808,17 +1789,6 @@ impl Render for RzrApp {
                                 this.start_extraction(cx);
                             }))
                             .child("Extract (Keep Source)")
-                            .into_any_element(),
-                        Stage::Ready if unrec_blocked => div()
-                            .px_4()
-                            .py_2()
-                            .rounded_md()
-                            .bg(card_alt)
-                            .border_1()
-                            .border_color(warn_amber)
-                            .text_color(warn_amber)
-                            .text_sm()
-                            .child("Unrecoverable / Keep Required")
                             .into_any_element(),
                         Stage::Ready => div()
                             .id("arm-btn")
@@ -1856,7 +1826,7 @@ impl Render for RzrApp {
                                         if let Some(ref p) = this.probe {
                                             this.status_text = p.preflight_msg.replace(
                                                 "pass --allow-unrecoverable or -k/--keep",
-                                                "enable Unrecoverable or Keep Archive",
+                                                "confirm Unrecoverable at extraction time, or use Keep Archive",
                                             );
                                         }
                                         cx.notify();
@@ -1877,6 +1847,51 @@ impl Render for RzrApp {
                                         this.start_extraction(cx);
                                     }))
                                     .child("CONFIRM DELETE & EXTRACT"),
+                            )
+                            .into_any_element(),
+                        Stage::ConfirmUnrecoverable => div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                // Default choice: visually marked as Cancel. No keyboard
+                                // activation is wired for these buttons, so Enter/Space
+                                // cannot approve the override by muscle memory.
+                                div()
+                                    .id("cancel-unrec")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(card_alt)
+                                    .border_1()
+                                    .border_color(accent)
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stage = Stage::Ready;
+                                        if let Some(ref p) = this.probe {
+                                            this.status_text = p.preflight_msg.replace(
+                                                "pass --allow-unrecoverable or -k/--keep",
+                                                "confirm Unrecoverable at extraction time, or use Keep Archive",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("proceed-unrec-anyway")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(warn_amber)
+                                    .text_color(rgb(0x0A0D10))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.proceed_unrecoverable(cx);
+                                    }))
+                                    .child("Proceed anyway"),
                             )
                             .into_any_element(),
                         Stage::Done => div()
@@ -2344,6 +2359,106 @@ mod tests {
             preflight_msg: String::new(),
             resolved_unrar: None,
         }
+    }
+
+    fn nonresumable_probe_report(archive: &str) -> ProbeReport {
+        ProbeReport {
+            archive: PathBuf::from(archive),
+            out_dir: PathBuf::from("/tmp/rzr-gui-unrec-out"),
+            out_exists: false,
+            is_resume: false,
+            vols: vec![PathBuf::from(archive)],
+            total_size: 4096,
+            family_label: "ZIP".into(),
+            preflight_msg: "Pre-flight check passed (archive directory matches the volume set; non-resumable if interrupted during hole-punching, pass --allow-unrecoverable or -k/--keep).".into(),
+            resolved_unrar: None,
+        }
+    }
+
+    // A generic Start/Confirm click must not start a destructive run against
+    // a non-resumable archive: the unrecoverable override needs its own
+    // explicit step. Pre-fix, start_extraction went straight to Extracting.
+    #[gpui::test]
+    fn generic_confirm_does_not_start_unrecoverable_without_explicit_step(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| RzrApp::new(None, cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |app, _, _| {
+                app.probe = Some(nonresumable_probe_report("/tmp/rzr_unrec_gui.zip"));
+                app.keep = false;
+                app.allow_unrecoverable = false;
+                app.stage = Stage::ConfirmDelete;
+            })
+            .unwrap();
+
+        window
+            .update(cx, |app, _, cx| app.start_extraction(cx))
+            .unwrap();
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    app.stage != Stage::Extracting,
+                    "generic confirm must not start an unrecoverable run without the explicit step"
+                );
+                assert!(
+                    !app.allow_unrecoverable,
+                    "the unrecoverable override must not be auto-granted"
+                );
+            })
+            .unwrap();
+    }
+
+    // The dedicated Proceed anyway step is the only way an unrecoverable run
+    // starts: it grants the override interactively, and only then does the
+    // gate let extraction begin.
+    #[gpui::test]
+    fn proceed_anyway_grants_and_starts_unrecoverable(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_window, cx| RzrApp::new(None, cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |app, _, _| {
+                app.probe = Some(nonresumable_probe_report("/tmp/rzr_unrec_gui.zip"));
+                app.keep = false;
+                app.allow_unrecoverable = false;
+                app.stage = Stage::ConfirmDelete;
+            })
+            .unwrap();
+
+        // The gate is required before anything starts.
+        window
+            .update(cx, |app, _, cx| {
+                assert!(app.unrecoverable_gate_needed());
+                app.start_extraction(cx);
+            })
+            .unwrap();
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    app.stage == Stage::ConfirmUnrecoverable,
+                    "stage must be the dedicated unrecoverable confirmation"
+                );
+            })
+            .unwrap();
+
+        // Proceed anyway grants the override interactively and starts the run.
+        window
+            .update(cx, |app, _, cx| app.proceed_unrecoverable(cx))
+            .unwrap();
+        window
+            .read_with(cx, |app, _| {
+                assert!(app.allow_unrecoverable, "the grant must be recorded");
+                assert!(
+                    app.stage == Stage::Extracting,
+                    "with the grant in place the run may start"
+                );
+                assert!(
+                    !app.unrecoverable_gate_needed(),
+                    "the grant must satisfy the gate"
+                );
+            })
+            .unwrap();
     }
 
     // Reproduces the probe race: if the user selects archive B while archive A's

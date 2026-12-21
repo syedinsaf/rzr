@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::Parser;
 use mimalloc::MiMalloc;
-use rzr::{ExtractOptions, fmt_bytes, parse_bytes, probe_archive_with_options};
-use std::io::{self, Write};
+use rzr::{ExtractOptions, ProbeReport, fmt_bytes, parse_bytes, probe_archive_with_options};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -99,6 +99,49 @@ fn confirm() -> Result<bool> {
     Ok(is_confirmed(&s))
 }
 
+fn is_strict_yes(input: &str) -> bool {
+    input.trim().eq_ignore_ascii_case("yes")
+}
+
+fn confirm_unrecoverable(family_label: &str) -> Result<bool> {
+    eprintln!();
+    eprintln!(
+        "This {family_label} archive is NON-RESUMABLE: if extraction is interrupted, the blocks already freed cannot be restored and the archive cannot be restarted."
+    );
+    eprint!("Type 'yes' to allow unrecoverable extraction (any other input aborts): ");
+    io::stderr().flush()?;
+    let mut s = String::new();
+    io::stdin().read_line(&mut s)?;
+    Ok(is_strict_yes(&s))
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum UnrecoverableGate {
+    /// The flag was passed, or the run does not need it: proceed with the flag value.
+    Proceed(bool),
+    /// Interactive run that needs the override: the destructive-reclaim confirm
+    /// does not grant it, so require a typed 'yes' in a separate prompt.
+    AskTypedYes,
+    /// Non-interactive run missing the flag: pass false through and let
+    /// extract_with_progress bail before touching anything with a clear
+    /// "pass --allow-unrecoverable" error.
+    DeferToLibrary,
+}
+
+fn unrecoverable_gate(flag: bool, needs: bool, interactive: bool) -> UnrecoverableGate {
+    if !needs || flag {
+        UnrecoverableGate::Proceed(flag)
+    } else if interactive {
+        UnrecoverableGate::AskTypedYes
+    } else {
+        UnrecoverableGate::DeferToLibrary
+    }
+}
+
+fn needs_unrecoverable(keep: bool, probe: &ProbeReport) -> bool {
+    !keep && !probe.is_resume && probe.preflight_msg.contains("non-resumable")
+}
+
 fn run(o: Opts) -> Result<bool> {
     if o.install_unrar {
         let path = rzr::install_unrar()?;
@@ -170,6 +213,31 @@ fn run(o: Opts) -> Result<bool> {
         return Ok(false);
     }
 
+    // The destructive-reclaim confirm above does not grant the unrecoverable
+    // override. Interactive runs get a separate typed-'yes' prompt; non-
+    // interactive runs (-y or non-TTY) only honor the explicit flag, and the
+    // library bails before touching anything when a run needs it.
+    let interactive = !o.yes && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let allow_unrecoverable = match unrecoverable_gate(
+        o.allow_unrecoverable,
+        needs_unrecoverable(o.keep, &probe),
+        interactive,
+    ) {
+        UnrecoverableGate::Proceed(v) => v,
+        UnrecoverableGate::AskTypedYes => {
+            if confirm_unrecoverable(&probe.family_label)? {
+                eprintln!(
+                    "Unrecoverable override granted interactively for this run (same effect as --allow-unrecoverable)."
+                );
+                true
+            } else {
+                eprintln!("Aborted, nothing was changed.");
+                return Ok(false);
+            }
+        }
+        UnrecoverableGate::DeferToLibrary => false,
+    };
+
     let extract_opts = ExtractOptions {
         archive,
         chunk: o.chunk,
@@ -180,7 +248,7 @@ fn run(o: Opts) -> Result<bool> {
         no_punch: o.no_punch,
         reverse: o.reverse,
         keep: o.keep,
-        allow_unrecoverable: o.allow_unrecoverable || (!o.yes && !o.keep),
+        allow_unrecoverable,
         replace: o.replace,
         ignore_space: o.ignore_space,
         skip_preflight: true,
@@ -239,6 +307,88 @@ mod tests {
         assert!(!is_confirmed("N"));
         assert!(!is_confirmed(""));
         assert!(!is_confirmed("maybe"));
+    }
+
+    // The destructive-reclaim confirm must not grant the unrecoverable
+    // override: only the explicit flag, or a separate typed-'yes' prompt in
+    // an interactive run, may enable it.
+    #[test]
+    fn unrecoverable_gate_never_auto_grants() {
+        // Non-interactive (-y or non-TTY) never auto-grants.
+        assert_eq!(
+            unrecoverable_gate(false, true, false),
+            UnrecoverableGate::DeferToLibrary
+        );
+        // Interactive runs that need the override get a separate typed-yes prompt.
+        assert_eq!(
+            unrecoverable_gate(false, true, true),
+            UnrecoverableGate::AskTypedYes
+        );
+        // The explicit flag always wins.
+        assert_eq!(
+            unrecoverable_gate(true, true, true),
+            UnrecoverableGate::Proceed(true)
+        );
+        assert_eq!(
+            unrecoverable_gate(true, true, false),
+            UnrecoverableGate::Proceed(true)
+        );
+        // Runs that do not need the override proceed unchanged.
+        assert_eq!(
+            unrecoverable_gate(false, false, true),
+            UnrecoverableGate::Proceed(false)
+        );
+        assert_eq!(
+            unrecoverable_gate(false, false, false),
+            UnrecoverableGate::Proceed(false)
+        );
+    }
+
+    #[test]
+    fn unrecoverable_second_gate_requires_typed_yes() {
+        // A bare 'y' (which satisfies the first confirm) must not satisfy the
+        // unrecoverable gate, and empty input aborts.
+        assert!(!is_strict_yes("y\n"));
+        assert!(!is_strict_yes("Y"));
+        assert!(!is_strict_yes("\n"));
+        assert!(!is_strict_yes(""));
+        assert!(!is_strict_yes("no"));
+        assert!(!is_strict_yes("yeah"));
+        assert!(is_strict_yes("yes\n"));
+        assert!(is_strict_yes("YES"));
+        assert!(is_strict_yes(" yes "));
+    }
+
+    #[test]
+    fn needs_unrecoverable_ignores_keep_and_resume() {
+        let make = |is_resume: bool, msg: &str| ProbeReport {
+            archive: PathBuf::from("a.zip"),
+            out_dir: PathBuf::from("out"),
+            out_exists: false,
+            is_resume,
+            vols: vec![],
+            total_size: 0,
+            family_label: "ZIP".into(),
+            preflight_msg: msg.into(),
+            resolved_unrar: None,
+        };
+        let marker = "Pre-flight check passed (non-resumable if interrupted, pass --allow-unrecoverable or -k/--keep).";
+        assert!(needs_unrecoverable(false, &make(false, marker)));
+        assert!(
+            !needs_unrecoverable(true, &make(false, marker)),
+            "keep mode never needs the override"
+        );
+        assert!(
+            !needs_unrecoverable(false, &make(true, marker)),
+            "resume runs go through the journal path"
+        );
+        assert!(
+            !needs_unrecoverable(
+                false,
+                &make(false, "Pre-flight check passed (TAR stream ready).")
+            ),
+            "resumable archives need no gate"
+        );
     }
 
     #[test]
