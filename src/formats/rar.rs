@@ -91,6 +91,46 @@ fn spawn_unrar(cmd: &mut Command, unrar: &Path) -> Result<Child> {
     })
 }
 
+/// Kills and reaps the `unrar` child if the owning function returns early
+/// (via `?` or panic) before its normal `wait()`, so unrar never keeps
+/// extracting after an error has been reported. Call `disarm()` after the
+/// normal wait to disable this.
+struct UnrarGuard {
+    child: Option<Child>,
+    stop_feed: Option<Arc<AtomicBool>>,
+}
+
+impl UnrarGuard {
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+}
+
+impl Drop for UnrarGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.stop_feed {
+            f.store(true, Ordering::Release);
+        }
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl std::ops::Deref for UnrarGuard {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        self.child.as_ref().expect("unrar child already reaped")
+    }
+}
+
+impl std::ops::DerefMut for UnrarGuard {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("unrar child already reaped")
+    }
+}
+
 pub fn parse_unrar_lt_size(output: &str) -> u64 {
     let mut total = 0u64;
     let mut is_file = false;
@@ -337,6 +377,12 @@ fn run_streamed(opts: &RarOpts<'_>) -> Result<()> {
 
     let stop_feed = Arc::new(AtomicBool::new(false));
     let stop_feed_thr = Arc::clone(&stop_feed);
+    // Guard the child: any early return from here on (e.g. a stdout read error)
+    // must not leave unrar extracting or the feeder punching the archive.
+    let mut guard = UnrarGuard {
+        child: Some(child),
+        stop_feed: Some(Arc::clone(&stop_feed)),
+    };
     let saw_err_feed = Arc::clone(&saw_error);
     let vols_owned = opts.vols.to_vec();
     let chunk = opts.chunk;
@@ -404,13 +450,14 @@ fn run_streamed(opts: &RarOpts<'_>) -> Result<()> {
         }
         if wrong_pw.load(Ordering::Acquire) {
             stop_feed.store(true, Ordering::Release);
-            let _ = child.kill();
+            let _ = guard.kill();
             break;
         }
     }
 
     stop_feed.store(true, Ordering::Release);
-    let status = child.wait()?;
+    let status = guard.wait()?;
+    guard.disarm();
     let _ = err_handle.join();
     let mut rdr = feeder
         .join()
@@ -454,6 +501,12 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
     let mut child = spawn_unrar(&mut cmd, opts.unrar)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    // Guard the child: any early return from here on (e.g. a failed volume
+    // deletion) must not leave unrar running.
+    let mut guard = UnrarGuard {
+        child: Some(child),
+        stop_feed: None,
+    };
 
     let saw_error = Arc::new(AtomicBool::new(false));
     let wrong_pw = Arc::new(AtomicBool::new(false));
@@ -476,7 +529,7 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
             eprint!("{line}");
         }
         if wrong_pw.load(Ordering::Acquire) {
-            let _ = child.kill();
+            let _ = guard.kill();
             break;
         }
         if let Some(i) = line.find("Extracting from") {
@@ -487,7 +540,7 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
                     thread::sleep(Duration::from_millis(500));
                     if saw_error.load(Ordering::Acquire) {
                         if wrong_pw.load(Ordering::Acquire) {
-                            let _ = child.kill();
+                            let _ = guard.kill();
                         }
                         break;
                     }
@@ -536,7 +589,8 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
         }
     }
 
-    let status = child.wait()?;
+    let status = guard.wait()?;
+    guard.disarm();
     let _ = err_handle.join();
 
     if wrong_pw.load(Ordering::Acquire) {
@@ -783,5 +837,63 @@ esac
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_multivol_kills_unrar_on_early_error() {
+        let dir = std::env::temp_dir().join(format!("rzr_rar_orphan_{}.d", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("unrar.pid");
+        let fake = dir.join("fake-unrar.sh");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$$\" > {}\necho \"Extracting from vol1.rar\"\necho \"Extracting from vol2.rar\"\nexec sleep 10\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let vol1 = dir.join("vol1.rar");
+        let vol2 = dir.join("vol2.rar");
+        let vols = vec![vol1, vol2];
+        let out = dir.join("out");
+        let opts = RarOpts {
+            unrar: &fake,
+            style: Style::RarPart,
+            main: &vols[0],
+            vols: &vols,
+            out: &out,
+            chunk: 1 << 20,
+            allow_punch: false,
+            keep: false,
+            total_size: 0,
+            password: None,
+            verbose: false,
+            progress_tx: None,
+        };
+
+        // vol1.rar does not exist on disk, so deleting it once unrar announces
+        // vol2 fails and run_multivol returns early. The unrar child must be
+        // killed and reaped by then, not left running.
+        let res = run_multivol(&opts);
+        assert!(
+            res.is_err(),
+            "run_multivol must fail when the finished volume cannot be deleted"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("fake unrar wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid is a number");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "unrar child (pid {pid}) must be killed and reaped when run_multivol returns early, but it is still running"
+        );
     }
 }
