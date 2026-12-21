@@ -1718,20 +1718,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn async_worker_punch_error_keeps_os_code() {
         // Drive the worker directly: keep=true opens the volume read-only, so
-        // a punch fails with a real OS error (EBADF on Linux). Main's first
-        // punch fence answer must keep raw_os_error, because
-        // is_punch_unsupported classifies unsupported filesystems
-        // (Windows exFAT/FAT32) by OS code and falls back to Shift mode; a
-        // reconstruction that drops the code turns that into a hard failure.
+        // a punch fails with a real OS error. Main's first punch fence answer
+        // must keep raw_os_error, because is_punch_unsupported classifies
+        // unsupported filesystems (Windows exFAT/FAT32) by OS code and falls
+        // back to Shift mode; a reconstruction that drops the code turns that
+        // into a hard failure.
         let dir = std::env::temp_dir().join(format!("rzr_reader_punchcode_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let vol = dir.join("vol.bin");
         fs::write(&vol, vec![0u8; 8192]).unwrap();
+
+        // Learn this platform's errno for punching a read-only fd by doing the
+        // same punch directly. The code differs per platform (Linux reports
+        // EBADF, macOS reports EPERM), so hardcoding one value is wrong; the
+        // fence must return whatever a direct punch on the same fd produces.
+        let expected_code = {
+            let ro = File::open(&vol).unwrap();
+            let mut sparse_marked = false;
+            match punch_hole_range(&ro, &mut sparse_marked, 0, 4096) {
+                Err(e) => e.raw_os_error(),
+                Ok(_) => None,
+            }
+        };
+        assert!(
+            expected_code.is_some(),
+            "punching a read-only fd must fail with an OS code"
+        );
 
         let aio = AsyncIo::spawn(vec![vol], 4096, 0, 0, 2, 0, true);
 
@@ -1753,7 +1770,7 @@ mod tests {
         let err = aio.fence().unwrap_err();
         assert_eq!(
             err.raw_os_error(),
-            Some(libc::EBADF),
+            expected_code,
             "the fence ack must keep the punch error's OS code: {err}"
         );
 
