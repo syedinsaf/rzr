@@ -100,6 +100,7 @@ impl AsyncIo {
             let mut eof_all = start_vol >= vols.len();
             let mut eof_sent = false;
             let mut fatal_err: Option<io::Error> = None;
+            let mut fatal_notified = false;
 
             let open_read_vol =
                 |idx: usize, off: u64, open_vols: &mut [Option<OpenVol>]| -> io::Result<()> {
@@ -193,6 +194,15 @@ impl AsyncIo {
                 }
 
                 if eof_all || fatal_err.is_some() {
+                    // Punch and volume-delete failures set fatal_err silently,
+                    // which would leave main blocked on the next ready message
+                    // forever. Notify once here. The open/read failure sites
+                    // already send ReadyMsg::Err inline and set fatal_notified.
+                    if !fatal_notified && let Some(e) = fatal_err.as_ref() {
+                        let _ =
+                            ready_tx.send(ReadyMsg::Err(io::Error::new(e.kind(), e.to_string())));
+                        fatal_notified = true;
+                    }
                     if eof_all && !eof_sent && fatal_err.is_none() {
                         let _ = ready_tx.send(ReadyMsg::EofAll);
                         eof_sent = true;
@@ -221,6 +231,7 @@ impl AsyncIo {
                         Ok(mut buf) => {
                             if let Err(e) = open_read_vol(read_vol, read_off, &mut open_vols) {
                                 let _ = ready_tx.send(ReadyMsg::Err(e));
+                                fatal_notified = true;
                                 fatal_err = Some(io::Error::other("open failed"));
                                 continue;
                             }
@@ -248,6 +259,7 @@ impl AsyncIo {
                                 }
                                 Err(e) => {
                                     let _ = ready_tx.send(ReadyMsg::Err(e));
+                                    fatal_notified = true;
                                     fatal_err = Some(io::Error::other("read failed"));
                                 }
                             }
@@ -1626,5 +1638,73 @@ mod tests {
             assert!(!p1.exists());
             assert!(!p2.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_worker_fatal_error_wakes_main() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+
+        // The async punch path only exists with readahead_slots >= 2.
+        assert!(
+            stream_budget().readahead_slots >= 2,
+            "this test requires the async punch path (readahead_slots >= 2)"
+        );
+
+        let dir = std::env::temp_dir().join(format!("rzr_reader_delwake_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol0 = dir.join("vol0.bin");
+        let vol1 = dir.join("vol1.bin");
+        let data0: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        // vol1 is deliberately large: the worker is still mid-stream on it when
+        // vol0's delete fails, so eof_all stays unset and no EofAll is emitted.
+        let data1: Vec<u8> = (0..(8 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&vol0, &data0).unwrap();
+        fs::write(&vol1, &data1).unwrap();
+
+        // Make the containing directory read-only. Opening volumes read-write
+        // still works (files are rw, the dir is r-x) and punches succeed, but
+        // deleting vol0 once it is exhausted fails with EACCES. That worker fatal
+        // error used to be recorded without notifying main, which then blocked
+        // forever waiting for the next chunk (eof_all unset, so no EofAll either).
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let v0 = vol0.clone();
+        let v1 = vol1.clone();
+        let total = (data0.len() + data1.len()) as u64;
+        let handle = thread::spawn(move || {
+            let mut rdr = VolumeReader::new(vec![v0, v1], 64 << 10, true, total, false);
+            let mut out = Vec::new();
+            let res = rdr.read_to_end(&mut out);
+            let _ = rdr.finish();
+            let _ = tx.send(res);
+        });
+
+        // A timeout keeps the pre-fix hang from stalling the suite: it fails
+        // cleanly instead of blocking forever.
+        let received = rx.recv_timeout(Duration::from_secs(10));
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+
+        match received {
+            Err(_) => panic!(
+                "read hung: the async worker recorded a fatal error without waking main (timed out)"
+            ),
+            Ok(Ok(_)) => {
+                panic!(
+                    "read unexpectedly succeeded; the volume-delete failure must surface an error"
+                )
+            }
+            Ok(Err(e)) => assert_eq!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied,
+                "the volume-delete failure must reach main as an error: {e}"
+            ),
+        }
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
