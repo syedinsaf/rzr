@@ -67,6 +67,17 @@ struct OpenVol {
     freed_to: u64,
 }
 
+/// Copy an io::Error for cross-thread delivery. io::Error is not Clone, so
+/// OS errors are rebuilt from their code (keeping raw_os_error, which
+/// is_punch_unsupported needs to classify unsupported filesystems) and
+/// non-OS errors from kind + message.
+fn clone_io_error(e: &io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
 struct AsyncIo {
     cmd_tx: Option<Sender<IoCmd>>,
     ready_rx: Receiver<ReadyMsg>,
@@ -176,7 +187,7 @@ impl AsyncIo {
                     }
                     IoCmd::Fence(ack) => {
                         let res = match fatal_err {
-                            Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
+                            Some(e) => Err(clone_io_error(e)),
                             None => Ok(()),
                         };
                         let _ = ack.send(res);
@@ -199,8 +210,7 @@ impl AsyncIo {
                     // forever. Notify once here. The open/read failure sites
                     // already send ReadyMsg::Err inline and set fatal_notified.
                     if !fatal_notified && let Some(e) = fatal_err.as_ref() {
-                        let _ =
-                            ready_tx.send(ReadyMsg::Err(io::Error::new(e.kind(), e.to_string())));
+                        let _ = ready_tx.send(ReadyMsg::Err(clone_io_error(e)));
                         fatal_notified = true;
                     }
                     if eof_all && !eof_sent && fatal_err.is_none() {
@@ -1705,6 +1715,66 @@ mod tests {
         }
 
         handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn async_worker_punch_error_keeps_os_code() {
+        // Drive the worker directly: keep=true opens the volume read-only, so
+        // a punch fails with a real OS error. Main's first punch fence answer
+        // must keep raw_os_error, because is_punch_unsupported classifies
+        // unsupported filesystems (Windows exFAT/FAT32) by OS code and falls
+        // back to Shift mode; a reconstruction that drops the code turns that
+        // into a hard failure.
+        let dir = std::env::temp_dir().join(format!("rzr_reader_punchcode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("vol.bin");
+        fs::write(&vol, vec![0u8; 8192]).unwrap();
+
+        // Learn this platform's errno for punching a read-only fd by doing the
+        // same punch directly. The code differs per platform (Linux reports
+        // EBADF, macOS reports EPERM), so hardcoding one value is wrong; the
+        // fence must return whatever a direct punch on the same fd produces.
+        let expected_code = {
+            let ro = File::open(&vol).unwrap();
+            let mut sparse_marked = false;
+            match punch_hole_range(&ro, &mut sparse_marked, 0, 4096) {
+                Err(e) => e.raw_os_error(),
+                Ok(_) => None,
+            }
+        };
+        assert!(
+            expected_code.is_some(),
+            "punching a read-only fd must fail with an OS code"
+        );
+
+        let aio = AsyncIo::spawn(vec![vol], 4096, 0, 0, 2, 0, true);
+
+        // The first message proves the volume opened and a chunk was read.
+        match aio.ready_rx.recv() {
+            Ok(ReadyMsg::Data { .. }) => {}
+            _ => panic!("expected the first Data message from the worker"),
+        }
+
+        // Punch the read-only volume: the worker records the OS error, and the
+        // fence ack must carry it back intact, OS code included.
+        aio.send(IoCmd::Punch {
+            buf: vec![0u8; 4096],
+            vol_idx: 0,
+            off_start: 0,
+            off_end: 4096,
+        })
+        .unwrap();
+        let err = aio.fence().unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            expected_code,
+            "the fence ack must keep the punch error's OS code: {err}"
+        );
+
+        drop(aio);
         let _ = fs::remove_dir_all(&dir);
     }
 }
