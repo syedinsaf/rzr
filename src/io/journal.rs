@@ -126,7 +126,27 @@ fn write_atomic(path: &Path, payload: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to commit journal {}", path.display()))?;
+    // The rename is only durable once the directory entry itself is flushed.
+    // Without this, a power loss can leave the old journal (or no journal at
+    // all) on disk even though the rename "succeeded". Best-effort: a dir
+    // that cannot be opened for sync is not a fatal error, matching the
+    // existing sync_dir behavior for reclaimed archive bytes.
+    sync_dir(path.parent().unwrap_or(path));
     Ok(())
+}
+
+/// Flush directory metadata to disk on Unix. On Windows, opening a directory
+/// handle requires FILE_FLAG_BACKUP_SEMANTICS, which std::fs::File::open does
+/// not set, so the sync is a no-op there rather than an unverified raw Win32
+/// call. NTFS metadata journaling makes the rename durable enough for the
+/// crash-resume contract without it.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 pub fn save(path: &Path, j: &Journal) -> Result<()> {
