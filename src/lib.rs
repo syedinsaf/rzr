@@ -1106,6 +1106,94 @@ pub fn extract_with_progress(
     }
 }
 
+/// Refuse to resume when a volume no longer holds the region the journal says
+/// it still needs. Reverse extraction consumes entries from the back and
+/// truncates the volume tail as it goes, so a volume legitimately shrinks
+/// below its recorded size; what must survive is the un-consumed head region
+/// [0, cutoff). Forward extraction consumes from the head, so its whole
+/// recorded size must survive. A volume replaced by a smaller file (or a
+/// larger one that shifts every offset) would make resume read misaligned
+/// bytes or hit a confusing EOF mid-extraction, and the forward path can even
+/// delete the mismatched volume as "exhausted". Check before anything is
+/// touched.
+fn validate_resume_volumes(j: &Journal, vols: &[PathBuf], vsizes: &[u64]) -> Result<()> {
+    // Per volume, the minimum length the on-disk file must still hold.
+    let mut needs: Vec<u64> = vec![0; vols.len()];
+    match j {
+        Journal::ForwardZip { .. } => {
+            for (i, &sz) in vsizes.iter().enumerate() {
+                needs[i] = sz;
+            }
+        }
+        Journal::ReverseZip {
+            entries, completed, ..
+        } => {
+            let cutoff = if *completed == 0 {
+                // Nothing consumed yet: the whole set is still needed.
+                u64::MAX
+            } else {
+                entries[completed - 1].global_lh_offset
+            };
+            fill_head_needs(vsizes, cutoff, &mut needs);
+        }
+        Journal::ReverseTar {
+            entries, completed, ..
+        } => {
+            let cutoff = if *completed == 0 {
+                u64::MAX
+            } else {
+                entries[completed - 1].header_global_off
+            };
+            fill_head_needs(vsizes, cutoff, &mut needs);
+        }
+        Journal::ReverseSevenZ {
+            block_starts,
+            completed_blocks,
+            ..
+        } => {
+            let cutoff = if *completed_blocks == 0 {
+                u64::MAX
+            } else {
+                block_starts[block_starts.len() - *completed_blocks]
+            };
+            fill_head_needs(vsizes, cutoff, &mut needs);
+        }
+        Journal::DestructiveStarted { .. } => return Ok(()),
+    }
+    for (i, min_len) in needs.iter().enumerate() {
+        let meta = match fs::metadata(&vols[i]) {
+            Ok(m) => m,
+            // A volume the journal already marked as freed is gone; the readers
+            // handle that. Only a present-but-short volume is a mismatch.
+            Err(_) => continue,
+        };
+        if meta.len() < *min_len {
+            anyhow::bail!(
+                "{} is {} bytes but the journal says at least {} are still needed; the volume was replaced or truncated and cannot be resumed",
+                vols[i].display(),
+                meta.len(),
+                min_len
+            );
+        }
+    }
+    Ok(())
+}
+
+/// For reverse resumes the un-consumed region is the head [0, cutoff): each
+/// volume must still hold min(its size, cutoff - its start) bytes.
+fn fill_head_needs(vsizes: &[u64], cutoff: u64, needs: &mut [u64]) {
+    let mut start = 0u64;
+    for (i, &sz) in vsizes.iter().enumerate() {
+        let end = start + sz;
+        if end <= cutoff {
+            needs[i] = sz;
+        } else if start < cutoff {
+            needs[i] = cutoff - start;
+        }
+        start = end;
+    }
+}
+
 fn run_resume(
     opts: &ExtractOptions,
     jpath: &Path,
@@ -1120,6 +1208,7 @@ fn run_resume(
     let vpaths_owned = vpaths.to_vec();
     let vsizes_owned = vsizes.to_vec();
     let pw = opts.password.as_deref();
+    validate_resume_volumes(&j, &vols, &vsizes_owned)?;
 
     match j {
         Journal::ReverseZip {
@@ -1620,6 +1709,103 @@ mod tests {
         assert!(msg.contains("--keep"), "unexpected message: {msg}");
         // The archive must not be freed any further.
         assert_eq!(fs::metadata(&zp).unwrap().len(), freed_len);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resume_bails_when_a_volume_was_replaced_with_a_smaller_file() {
+        let base = std::env::temp_dir().join(format!("rzr_volswap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let data = b"stored entry data ".repeat(500);
+        let zp = base.join("sample.zip");
+        write_stored_zip(&zp, &[(b"one.bin".as_slice(), data.as_slice())]);
+        let sz = fs::metadata(&zp).unwrap().len();
+
+        // Journal as if an intact reverse run was interrupted before freeing
+        // anything: completed == 0, archive untouched.
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "sample");
+        let mut rvs = reader::ReverseVolSet::open(vec![zp.clone()], &vs).unwrap();
+        let mut entries = zipstream::parse_central_directory(&mut rvs, false).unwrap();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.global_lh_offset));
+        journal::save(
+            &jp,
+            &Journal::ReverseZip {
+                vol_paths: vp,
+                vol_sizes: vs,
+                entries,
+                completed: 0,
+            },
+        )
+        .unwrap();
+        drop(rvs);
+
+        // The volume was replaced by a smaller file with the same name (a
+        // different download, a truncated copy). Resume must refuse loudly
+        // instead of reading a short file as clean EOF and deleting it.
+        let shorter = vec![9u8; 64];
+        fs::write(&zp, &shorter).unwrap();
+
+        let err = extract_with_progress(&keep_opts(zp.clone(), false), None)
+            .err()
+            .expect("resume against a replaced volume must be refused");
+        let msg = format!("{:#}", err);
+        assert!(
+            msg.contains("sample.zip"),
+            "the error must name the mismatched volume: {msg}"
+        );
+        // The replacement file must not have been consumed or deleted.
+        assert_eq!(
+            fs::metadata(&zp).unwrap().len(),
+            64,
+            "the replaced volume must be left untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resume_succeeds_when_the_volume_matches_the_journal() {
+        let base = std::env::temp_dir().join(format!("rzr_volmatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let data = b"stored entry data ".repeat(500);
+        let zp = base.join("sample.zip");
+        write_stored_zip(&zp, &[(b"one.bin".as_slice(), data.as_slice())]);
+        let sz = fs::metadata(&zp).unwrap().len();
+
+        let vp = vec![zp.to_string_lossy().into_owned()];
+        let vs = vec![sz];
+        let jp = journal::journal_path(&base, "sample");
+        let mut rvs = reader::ReverseVolSet::open(vec![zp.clone()], &vs).unwrap();
+        let mut entries = zipstream::parse_central_directory(&mut rvs, false).unwrap();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.global_lh_offset));
+        journal::save(
+            &jp,
+            &Journal::ReverseZip {
+                vol_paths: vp,
+                vol_sizes: vs,
+                entries,
+                completed: 0,
+            },
+        )
+        .unwrap();
+        drop(rvs);
+
+        // Same size as the journal recorded: validation must pass and the
+        // resume must extract normally.
+        extract_with_progress(&keep_opts(zp.clone(), false), None).unwrap();
+        assert_eq!(fs::read(base.join("sample/one.bin")).unwrap(), data);
+        assert!(!jp.exists(), "the journal must be cleaned up after resume");
+        assert!(
+            !zp.exists(),
+            "the archive must be freed after a clean resume"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
