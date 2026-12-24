@@ -988,6 +988,53 @@ esac
         );
     }
 
+    // The fake-unrar spawn can transiently race with a writer holding the
+    // script open: execve then fails with ETXTBSY ("Text file busy", os
+    // error 26). The wrong-password test hit this once in CI even though its
+    // own write handle is closed before the spawn (an external process on the
+    // runner held the file). Harden the harness two ways: create the script
+    // atomically (write to a temp name, set the exec bit, rename into place,
+    // so no partial script is ever visible and a stale inode cannot be exec'd)
+    // and retry the run a bounded number of times while the spawn error is
+    // ETXTBSY. Any other error, or persistent ETXTBSY, still fails the test.
+    #[cfg(target_os = "linux")]
+    const ETXTBSY: i32 = 26;
+
+    #[cfg(target_os = "linux")]
+    fn write_fake_unrar(dir: &Path, name: &str, content: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, content).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let final_path = dir.join(name);
+        std::fs::rename(&tmp, &final_path).unwrap();
+        final_path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_txtbsy(err: &anyhow::Error) -> bool {
+        err.chain().any(|e| {
+            e.downcast_ref::<io::Error>()
+                .and_then(|io_err| io_err.raw_os_error())
+                == Some(ETXTBSY)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_streamed_retrying_txtbsy(opts: &RarOpts<'_>) -> Result<()> {
+        let mut res = run_streamed(opts);
+        let mut attempts = 0;
+        loop {
+            let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
+            if !retry {
+                return res;
+            }
+            attempts += 1;
+            thread::sleep(Duration::from_millis(100));
+            res = run_streamed(opts);
+        }
+    }
+
     // A wrong password must stop unrar quickly, reap it, and leave the
     // archive untouched. Exercises run_streamed end to end with the child
     // and the feeder thread alive.
@@ -997,17 +1044,14 @@ esac
         let dir = std::env::temp_dir().join(format!("rzr_rar_streamed_{}.d", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("unrar.pid");
-        let fake = dir.join("fake-unrar.sh");
-        std::fs::write(
-            &fake,
-            format!(
+        let fake = write_fake_unrar(
+            &dir,
+            "fake-unrar.sh",
+            &format!(
                 "#!/bin/sh\necho \"$$\" > {}\necho \"Incorrect password for payload.bin\" >&2\nsleep 0.5\necho \"extracting\"\nexec sleep 10\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let vol = dir.join("archive.rar");
         let data = vec![7u8; 4096];
@@ -1029,12 +1073,97 @@ esac
             progress_tx: None,
         };
 
-        let res = run_streamed(&opts);
+        let res = run_streamed_retrying_txtbsy(&opts);
         assert!(res.is_err(), "a wrong password must fail run_streamed");
         let msg = format!("{:#}", res.unwrap_err());
         assert!(
             msg.contains("incorrect password"),
             "the failure must be classified as a wrong password: {msg}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("fake unrar wrote its pid")
+            .trim()
+            .parse()
+            .expect("pid is a number");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the unrar child (pid {pid}) must be killed and reaped, but it is still running"
+        );
+        assert!(
+            std::fs::read(&vol).is_ok_and(|kept| kept == data),
+            "the archive must be byte-identical after a wrong password"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Deterministic repro of the one-off CI failure on the wrong-password
+    // test: a writer thread holds the fake script open for writing while
+    // run_streamed spawns it, so execve fails with ETXTBSY ("Text file
+    // busy", os error 26), exactly like it did on the runner. The test's own
+    // write handle is closed before the spawn, so an external transient
+    // writer is the only possible source. The hardened harness must ride out
+    // the window and still complete the wrong-password flow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_streamed_survives_transient_txtbsy_on_unrar_spawn() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("rzr_rar_txtbsy_{}.d", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("unrar.pid");
+        let fake = write_fake_unrar(
+            &dir,
+            "fake-unrar.sh",
+            &format!(
+                "#!/bin/sh\necho \"$$\" > {}\necho \"Incorrect password for payload.bin\" >&2\nsleep 0.5\necho \"extracting\"\nexec sleep 10\n",
+                pidfile.display()
+            ),
+        );
+
+        // Hold the script open for writing until the spawn attempts have run
+        // their window, then close it.
+        let (opened_tx, opened_rx) = mpsc::channel();
+        let fake_w = fake.clone();
+        let writer = thread::spawn(move || {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fake_w)
+                .unwrap();
+            opened_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(250));
+            drop(f);
+        });
+        opened_rx.recv().unwrap(); // the script is now open for writing elsewhere
+
+        let vol = dir.join("archive.rar");
+        let data = vec![7u8; 4096];
+        std::fs::write(&vol, &data).unwrap();
+        let vols = vec![vol.clone()];
+        let out = dir.join("out");
+        let opts = RarOpts {
+            unrar: &fake,
+            style: Style::RarOld,
+            main: &vol,
+            vols: &vols,
+            out: &out,
+            chunk: 1 << 20,
+            allow_punch: false,
+            keep: false,
+            total_size: data.len() as u64,
+            password: Some("wrong"),
+            verbose: false,
+            progress_tx: None,
+        };
+
+        let res = run_streamed_retrying_txtbsy(&opts);
+        writer.join().unwrap();
+        assert!(res.is_err(), "a wrong password must fail run_streamed");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("incorrect password"),
+            "the harness must ride out the ETXTBSY window and still classify the wrong password: {msg}"
         );
 
         let pid: i32 = std::fs::read_to_string(&pidfile)
