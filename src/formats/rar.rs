@@ -772,15 +772,13 @@ Flags: split before
     #[cfg(unix)]
     #[test]
     fn large_entry_password_probe_surfaces_failures() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("rzr_rar_probe_{}_large", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let script = dir.join("fake_unrar.sh");
-        std::fs::write(
-            &script,
+        let script = write_fake_unrar(
+            &dir,
+            "fake_unrar.sh",
             r#"#!/bin/sh
 INUL=0
 PW=""
@@ -803,11 +801,7 @@ case "$PW" in
     exit 0;;
 esac
 "#,
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        );
 
         let main = dir.join("archive.rar");
         std::fs::write(&main, b"placeholder").unwrap();
@@ -817,7 +811,8 @@ esac
 
         // A corrupt archive is a non-password failure. It must surface the
         // real reason, not return a false Ok and not blame the password.
-        let res = verify_rar_password(&script, &main, "corrupt", "payload.bin", big);
+        let res =
+            verify_rar_password_retrying_txtbsy(&script, &main, "corrupt", "payload.bin", big);
         assert!(
             res.is_err(),
             "corrupt archive must not return a false Ok from the >64 MiB probe"
@@ -833,13 +828,13 @@ esac
         );
 
         // A wrong password must still be classified as a password error.
-        let res = verify_rar_password(&script, &main, "wrong", "payload.bin", big);
+        let res = verify_rar_password_retrying_txtbsy(&script, &main, "wrong", "payload.bin", big);
         assert!(res.is_err(), "wrong password must fail the probe");
         assert_eq!(format!("{:#}", res.unwrap_err()), "incorrect password");
 
         // A correct password on a readable archive must pass.
         assert!(
-            verify_rar_password(&script, &main, "good", "payload.bin", big).is_ok(),
+            verify_rar_password_retrying_txtbsy(&script, &main, "good", "payload.bin", big).is_ok(),
             "correct password must pass the probe"
         );
 
@@ -852,17 +847,14 @@ esac
         let dir = std::env::temp_dir().join(format!("rzr_rar_orphan_{}.d", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("unrar.pid");
-        let fake = dir.join("fake-unrar.sh");
-        std::fs::write(
-            &fake,
-            format!(
+        let fake = write_fake_unrar(
+            &dir,
+            "fake-unrar.sh",
+            &format!(
                 "#!/bin/sh\necho \"$$\" > {}\necho \"Extracting from vol1.rar\"\necho \"Extracting from vol2.rar\"\nexec sleep 10\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let vol1 = dir.join("vol1.rar");
         let vol2 = dir.join("vol2.rar");
@@ -886,7 +878,7 @@ esac
         // vol1.rar does not exist on disk, so deleting it once unrar announces
         // vol2 fails and run_multivol returns early. The unrar child must be
         // killed and reaped by then, not left running.
-        let res = run_multivol(&opts);
+        let res = run_multivol_retrying_txtbsy(&opts);
         assert!(
             res.is_err(),
             "run_multivol must fail when the finished volume cannot be deleted"
@@ -914,19 +906,30 @@ esac
         let dir = std::env::temp_dir().join(format!("rzr_rar_guard_{}.d", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("unrar.pid");
-        let fake = dir.join("fake-unrar.sh");
-        std::fs::write(
-            &fake,
-            format!(
+        let fake = write_fake_unrar(
+            &dir,
+            "fake-unrar.sh",
+            &format!(
                 "#!/bin/sh\necho \"$$\" > {}\nexec sleep 10\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
-        let child = Command::new(fake.as_path()).spawn().unwrap();
+        // Retry the spawn while a transient external writer holds the script
+        // open for writing (ETXTBSY), the same race that flaked run_streamed.
+        let child = loop {
+            match Command::new(fake.as_path()).spawn() {
+                Ok(c) => break c,
+                Err(e) => {
+                    let wrapped = anyhow::Error::new(e);
+                    if is_txtbsy(&wrapped) {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    panic!("could not start fake unrar: {wrapped:#}");
+                }
+            }
+        };
         let stop_feed = Arc::new(AtomicBool::new(false));
         let guard = UnrarGuard {
             child: Some(child),
@@ -997,10 +1000,10 @@ esac
     // so no partial script is ever visible and a stale inode cannot be exec'd)
     // and retry the run a bounded number of times while the spawn error is
     // ETXTBSY. Any other error, or persistent ETXTBSY, still fails the test.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     const ETXTBSY: i32 = 26;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn write_fake_unrar(dir: &Path, name: &str, content: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let tmp = dir.join(format!(".{name}.tmp"));
@@ -1011,7 +1014,7 @@ esac
         final_path
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn is_txtbsy(err: &anyhow::Error) -> bool {
         err.chain().any(|e| {
             e.downcast_ref::<io::Error>()
@@ -1032,6 +1035,44 @@ esac
             attempts += 1;
             thread::sleep(Duration::from_millis(100));
             res = run_streamed(opts);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_multivol_retrying_txtbsy(opts: &RarOpts<'_>) -> Result<()> {
+        let mut res = run_multivol(opts);
+        let mut attempts = 0;
+        loop {
+            let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
+            if !retry {
+                return res;
+            }
+            attempts += 1;
+            thread::sleep(Duration::from_millis(100));
+            res = run_multivol(opts);
+        }
+    }
+
+    // Same bounded retry for the >64 MiB password probe, whose first
+    // fallible step is also the unrar spawn.
+    #[cfg(unix)]
+    fn verify_rar_password_retrying_txtbsy(
+        unrar: &Path,
+        main: &Path,
+        pw: &str,
+        entry_name: &str,
+        entry_size: u64,
+    ) -> Result<()> {
+        let mut res = verify_rar_password(unrar, main, pw, entry_name, entry_size);
+        let mut attempts = 0;
+        loop {
+            let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
+            if !retry {
+                return res;
+            }
+            attempts += 1;
+            thread::sleep(Duration::from_millis(100));
+            res = verify_rar_password(unrar, main, pw, entry_name, entry_size);
         }
     }
 
