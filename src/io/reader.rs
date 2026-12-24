@@ -591,6 +591,10 @@ impl VolumeReader {
         self.progress_tx = tx;
     }
 
+    /// Install a callback that runs exactly once, after the first reclaim is
+    /// confirmed (a punch or volume delete actually freed bytes). A reclaim
+    /// that fails never runs it, so a failed first punch cannot leave a
+    /// DestructiveStarted marker behind while the archive is still intact.
     pub fn set_on_first_reclaim(&mut self, cb: impl FnMut() -> io::Result<()> + Send + 'static) {
         self.on_first_reclaim = Some(Box::new(cb));
     }
@@ -662,14 +666,14 @@ impl VolumeReader {
             if let Some(vol_idx) = self.async_cur_vol.take()
                 && delete
             {
-                self.notify_first_reclaim()?;
                 fs::remove_file(&self.vols[vol_idx])?;
+                self.notify_first_reclaim()?;
             }
         } else if let Some((p, f)) = self.cur.take() {
             drop(f);
             if delete {
-                self.notify_first_reclaim()?;
                 fs::remove_file(&p)?;
+                self.notify_first_reclaim()?;
             }
         }
         if let Some(ref tx) = self.progress_tx {
@@ -736,7 +740,6 @@ impl VolumeReader {
             if punch_end <= start {
                 return Ok(());
             }
-            self.notify_first_reclaim()?;
             let file = &mut self.cur.as_mut().unwrap().1;
             match self.mode {
                 Mode::Punch => {
@@ -748,6 +751,10 @@ impl VolumeReader {
                                 self.freed_to = actual_end;
                                 self.freed_total += actual_end - start;
                                 self.has_reclaimed = true;
+                                // Report the first reclaim only once it is confirmed: a
+                                // failed punch must not leave a DestructiveStarted marker
+                                // behind while the archive is still intact.
+                                self.notify_first_reclaim()?;
                             }
                             return Ok(());
                         }
@@ -766,6 +773,7 @@ impl VolumeReader {
                     self.has_reclaimed = true;
                     self.file_off = 0;
                     self.freed_to = 0;
+                    self.notify_first_reclaim()?;
                     return Ok(());
                 }
                 Mode::Keep => return Ok(()),
@@ -792,7 +800,6 @@ impl VolumeReader {
             let clamp = self.read_total.saturating_sub(self.safe_to_free);
             let punch_end = off_end.saturating_sub(clamp);
             let sent_punch = if self.mode != Mode::Keep && punch_end > off_start {
-                self.notify_first_reclaim()?;
                 if let Some(ref aio) = self.async_io {
                     aio.send(IoCmd::Punch {
                         buf: old_buf,
@@ -830,6 +837,11 @@ impl VolumeReader {
                         if let Some(ref aio) = self.async_io {
                             self.freed_total = aio.actual_freed.load(Ordering::Relaxed);
                         }
+                        // The fence ack confirms the first punch actually freed bytes;
+                        // only then report the first reclaim (same rule as reclaim()).
+                        if self.freed_total > 0 {
+                            self.notify_first_reclaim()?;
+                        }
                     }
                     Err(e) if is_punch_unsupported(&e) => {
                         eprintln!(
@@ -848,6 +860,7 @@ impl VolumeReader {
                         self.has_reclaimed = true;
                         self.file_off = 0;
                         self.freed_to = 0;
+                        self.notify_first_reclaim()?;
                         return self.refill();
                     }
                     Err(e) => return Err(e),
@@ -896,15 +909,20 @@ impl VolumeReader {
                 }
                 ReadyMsg::VolEof { vol_idx } => {
                     let delete = self.mode != Mode::Keep;
-                    if delete {
-                        self.notify_first_reclaim()?;
-                    }
                     if let Some(ref aio) = self.async_io {
                         aio.send(IoCmd::FinishVol { vol_idx, delete })?;
                     }
                     if delete {
+                        // Confirm the delete (and any punch queued before it) before
+                        // reporting the first reclaim: a failed delete must not leave a
+                        // marker while every volume is still intact. The fence costs one
+                        // sync point per volume boundary.
+                        if let Some(ref aio) = self.async_io {
+                            aio.fence()?;
+                        }
                         self.has_reclaimed = true;
                         self.vols_deleted += 1;
+                        self.notify_first_reclaim()?;
                     }
                     self.cur_vol_start += self.file_off;
                     self.async_cur_vol = None;
@@ -950,9 +968,9 @@ impl VolumeReader {
                 let (p, f) = self.cur.take().unwrap();
                 drop(f);
                 if self.mode != Mode::Keep {
-                    self.notify_first_reclaim()?;
                     fs::remove_file(&p)?;
                     self.vols_deleted += 1;
+                    self.notify_first_reclaim()?;
                 }
                 self.cur_vol_start += self.file_off;
                 continue;
@@ -1775,6 +1793,172 @@ mod tests {
         );
 
         drop(aio);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The first-reclaim hook reports the run as destructive (it saves the
+    // DestructiveStarted journal marker). It must only run once the first
+    // reclaim is actually confirmed: a failed first punch or volume delete has
+    // to leave the archive unlocked, because nothing was freed. The failure is
+    // injected by opening the volume read-only: Linux reports EBADF and macOS
+    // EPERM, neither of which is_punch_unsupported classifies, so the error
+    // propagates instead of falling back to Shift mode.
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_reclaim_hook_not_written_when_punch_fails() {
+        let dir = std::env::temp_dir().join(format!("rzr_reader_hookfail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("vol.bin");
+        let original: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&vol, &original).unwrap();
+        let sentinel = dir.join("reclaim.sentinel");
+
+        let mut rdr = VolumeReader::new(
+            vec![vol.clone()],
+            64 * 1024,
+            false,
+            original.len() as u64,
+            false,
+        );
+        // Force the synchronous punch path, the same path low readahead-slot
+        // machines take; the buffer is already allocated for sync mode.
+        rdr.mode = Mode::Punch;
+        // Stand in for the opened volume, but read-only, so the first punch
+        // fails with a real OS error.
+        let ro = File::open(&vol).unwrap();
+        rdr.cur = Some((vol.clone(), ro));
+        rdr.file_off = 0;
+        rdr.freed_to = 0;
+        let sentinel_file = sentinel.clone();
+        rdr.set_on_first_reclaim(move || fs::write(&sentinel, b"x").map_err(io::Error::other));
+
+        let mut sink = Vec::new();
+        let res = io::copy(&mut rdr, &mut sink);
+        assert!(
+            res.is_err(),
+            "the failed first punch must propagate as an error"
+        );
+        assert!(
+            !sentinel_file.exists(),
+            "the first-reclaim hook must not run when the punch freed nothing"
+        );
+        assert_eq!(fs::read(&vol).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_reclaim_hook_not_written_when_punch_fails() {
+        let dir = std::env::temp_dir().join(format!("rzr_reader_ahookfail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("vol.bin");
+        let original: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        fs::write(&vol, &original).unwrap();
+        let sentinel = dir.join("reclaim.sentinel");
+
+        // keep=true makes the worker open the volume read-only, so the first
+        // queued punch fails with a real OS error (Linux EBADF, macOS EPERM)
+        // and the first-punch fence reports it.
+        let aio = AsyncIo::spawn(vec![vol.clone()], 4096, 0, 0, 2, 0, true);
+        let mut rdr =
+            VolumeReader::new(vec![vol.clone()], 4096, false, original.len() as u64, false);
+        rdr.async_io = Some(aio);
+        rdr.mode = Mode::Punch;
+        rdr.buf = Vec::new(); // the async reader starts with an empty buffer
+        let sentinel_file = sentinel.clone();
+        rdr.set_on_first_reclaim(move || fs::write(&sentinel, b"x").map_err(io::Error::other));
+
+        let mut first = vec![0u8; 4096];
+        rdr.read_exact(&mut first).unwrap();
+        assert_eq!(&first, &original[..4096]);
+        let mut second = vec![0u8; 4096];
+        let res = rdr.read_exact(&mut second);
+        assert!(
+            res.is_err(),
+            "the failed first punch must propagate through the fence"
+        );
+        assert!(
+            !sentinel_file.exists(),
+            "the first-reclaim hook must not run when the punch freed nothing"
+        );
+        assert_eq!(fs::read(&vol).unwrap(), original);
+
+        drop(rdr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_hook_written_after_confirmed_reclaim() {
+        let dir = std::env::temp_dir().join(format!("rzr_reader_hookok_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("vol.bin");
+        let original: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        fs::write(&vol, &original).unwrap();
+        let sentinel = dir.join("reclaim.sentinel");
+
+        let mut rdr = VolumeReader::new(
+            vec![vol.clone()],
+            64 * 1024,
+            false,
+            original.len() as u64,
+            false,
+        );
+        rdr.mode = Mode::Punch;
+        let sentinel_file = sentinel.clone();
+        rdr.set_on_first_reclaim(move || fs::write(&sentinel, b"x").map_err(io::Error::other));
+
+        let mut out = Vec::new();
+        io::copy(&mut rdr, &mut out).unwrap();
+        assert!(
+            sentinel_file.exists(),
+            "the hook must run once the first reclaim is confirmed"
+        );
+        assert!(rdr.has_reclaimed);
+        assert_eq!(rdr.freed_total, original.len() as u64);
+        assert_eq!(out, original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_reclaim_hook_written_after_confirmed_punch() {
+        let dir = std::env::temp_dir().join(format!("rzr_reader_ahookok_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vol = dir.join("vol.bin");
+        let original: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        fs::write(&vol, &original).unwrap();
+        let sentinel = dir.join("reclaim.sentinel");
+
+        let aio = AsyncIo::spawn(vec![vol.clone()], 4096, 0, 0, 2, 0, false);
+        let mut rdr =
+            VolumeReader::new(vec![vol.clone()], 4096, false, original.len() as u64, false);
+        rdr.async_io = Some(aio);
+        rdr.mode = Mode::Punch;
+        rdr.buf = Vec::new();
+        let sentinel_file = sentinel.clone();
+        rdr.set_on_first_reclaim(move || fs::write(&sentinel, b"x").map_err(io::Error::other));
+
+        let mut first = vec![0u8; 4096];
+        rdr.read_exact(&mut first).unwrap();
+        assert_eq!(&first, &original[..4096]);
+        let mut second = vec![0u8; 4096];
+        rdr.read_exact(&mut second).unwrap();
+        // This refill queued the first punch and its fence confirmed it, so
+        // the hook has run by now.
+        assert!(
+            sentinel_file.exists(),
+            "the hook must run once the first punch fence confirms it"
+        );
+        assert!(rdr.has_reclaimed);
+        assert_eq!(&second, &original[4096..]);
+
+        drop(rdr);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2015,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_first_reclaim_hook_aborts_before_modifying_archive() {
+    fn failed_first_reclaim_hook_aborts_the_run() {
         let base = std::env::temp_dir().join(format!("rzr_hook_err_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -2036,8 +2036,12 @@ mod tests {
         let mut sink = Vec::new();
         let err = io::copy(&mut rdr, &mut sink).unwrap_err();
         assert!(err.to_string().contains("simulated disk full"));
-        assert!(rdr.untouched());
-        assert_eq!(fs::read(&p).unwrap(), original);
+        // The hook now runs after the first reclaim is confirmed (a failed
+        // first punch must not lock out an intact archive), so the archive is
+        // already modified when the hook error aborts the run. The error still
+        // propagates and nothing further is touched.
+        assert!(!rdr.untouched());
+        assert_eq!(fs::read(&p).unwrap(), original[64 * 1024..]);
 
         let _ = fs::remove_dir_all(&base);
     }
