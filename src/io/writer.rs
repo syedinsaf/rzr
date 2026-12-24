@@ -326,6 +326,21 @@ pub(crate) fn open_resume_output_file(dest: &Path, written: u64) -> Result<File>
     let mut f = opts
         .open(dest)
         .with_context(|| format!("failed to reopen {} for resume", dest.display()))?;
+    // The journal says `written` bytes were flushed to this file. If the
+    // file is now shorter (truncated, or replaced by a smaller one), the
+    // missing bytes can never be recovered: set_len would silently zero-
+    // extend the gap and bake zeros into the output. Bail instead. A
+    // longer file is normal after a crash mid-write and is truncated back
+    // down to `written`.
+    let cur_len = f.metadata()?.len();
+    if cur_len < written {
+        bail!(
+            "{} is {} bytes but the journal says {} were written; the output file was truncated or replaced and cannot be resumed",
+            dest.display(),
+            cur_len,
+            written
+        );
+    }
     f.set_len(written)?;
     f.seek(SeekFrom::Start(written))?;
     Ok(f)
@@ -371,6 +386,83 @@ pub(crate) fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A resume must not silently zero-extend a truncated or missing output
+    // file: the journal says N bytes were written, so the file must actually
+    // hold at least N bytes. Bailing keeps a crash-resume honest instead of
+    // baking zeros into the output. Truncating a LONGER file back down to
+    // written stays normal (a crash mid-write leaves extra bytes).
+    #[test]
+    fn resume_output_file_rejects_truncated_file() {
+        let dir = std::env::temp_dir().join(format!("rzr_resume_trunc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        std::fs::write(&dest, vec![7u8; 64]).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+
+        let res = open_resume_output_file(&dest, 64);
+        assert!(
+            res.is_err(),
+            "resuming into a truncated output file must error, not zero-extend it"
+        );
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().len(),
+            10,
+            "the failed resume must not have grown the file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resume_output_file_rejects_missing_file() {
+        let dir = std::env::temp_dir().join(format!("rzr_resume_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+
+        let res = open_resume_output_file(&dest, 64);
+        assert!(
+            res.is_err(),
+            "resuming with no output file on disk must error, not create a zero-filled one"
+        );
+        assert!(
+            !dest.exists(),
+            "the failed resume must not have created the file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resume_output_file_truncates_longer_file() {
+        let dir = std::env::temp_dir().join(format!("rzr_resume_long_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        std::fs::write(&dest, vec![7u8; 128]).unwrap();
+
+        let mut f = open_resume_output_file(&dest, 64).expect("resume must open a longer file");
+        assert_eq!(f.metadata().unwrap().len(), 64);
+        assert_eq!(f.stream_position().unwrap(), 64);
+        drop(f);
+        assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 64]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resume_output_file_opens_exact_length_file() {
+        let dir = std::env::temp_dir().join(format!("rzr_resume_exact_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.bin");
+        std::fs::write(&dest, vec![7u8; 64]).unwrap();
+
+        let mut f = open_resume_output_file(&dest, 64).expect("resume must open an exact file");
+        assert_eq!(f.stream_position().unwrap(), 64);
+        drop(f);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn safe_join_rejects_traversal() {
