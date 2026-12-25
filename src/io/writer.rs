@@ -353,9 +353,41 @@ fn is_windows_reserved_name(part: &str) -> bool {
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")
         || stem.eq_ignore_ascii_case("NUL")
-        || (stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9')
-            && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT")))
+        || is_com_lpt_port_name(stem)
+}
+
+// COM/LPT ports are three ASCII letters plus one digit. The digit may be an
+// ASCII 1-9 or a single superscript character (U+00B9, U+00B2, U+00B3), which
+// is two bytes in UTF-8, so the prefix and suffix are split by characters, not
+// bytes.
+fn is_com_lpt_port_name(stem: &str) -> bool {
+    let mut chars = stem.chars();
+    let prefix = match (chars.next(), chars.next(), chars.next()) {
+        (Some(a), Some(b), Some(c)) => [a, b, c],
+        _ => return false,
+    };
+    let prefix: String = prefix.iter().collect();
+    if !prefix.eq_ignore_ascii_case("COM") && !prefix.eq_ignore_ascii_case("LPT") {
+        return false;
+    }
+    let suffix: String = chars.collect();
+    is_com_lpt_port_number(&suffix)
+}
+
+// Windows reserves COM/LPT names numbered with the ASCII digits 1-9 as well
+// as the superscript digits 1, 2, 3 (U+00B9, U+00B2, U+00B3).
+fn is_com_lpt_port_number(suffix: &str) -> bool {
+    matches!(suffix.as_bytes().first(), Some(b) if matches!(b, b'1'..=b'9'))
+        || matches!(suffix.chars().next(), Some('\u{b9}' | '\u{b2}' | '\u{b3}'))
+}
+
+// True when a path component is made only of dots (plus optional trailing
+// spaces) and carries two or more dots, so Win32 normalizes it to "..".
+// A lone "." or ". " is the current directory and is not a traversal.
+fn is_dot_dot_component(part: &str) -> bool {
+    let dots = part.chars().filter(|c| *c == '.').count();
+    let only_dots_and_spaces = part.chars().all(|c| c == '.' || c == ' ');
+    only_dots_and_spaces && dots >= 2
 }
 
 /// Join an archive entry name onto `root`, refusing anything that would escape it
@@ -367,8 +399,15 @@ pub(crate) fn safe_join(root: &Path, name: &str) -> Result<PathBuf> {
     for part in norm.split('/') {
         match part {
             "" | "." => {}
-            ".." => bail!("refusing unsafe path in archive: {name}"),
             _ => {
+                // Win32 parses a component made only of dots (plus optional
+                // trailing spaces) as "." or "..": one dot is the current
+                // directory, two or more dots are the parent. So "..", ".. ",
+                // and "..." all escape the root and must be rejected, while
+                // "." and ordinary names like "a.." are fine.
+                if is_dot_dot_component(part) {
+                    bail!("refusing unsafe path in archive: {name}");
+                }
                 if cfg!(windows) && (part.contains(':') || is_windows_reserved_name(part)) {
                     bail!("refusing unsafe path in archive: {name}");
                 }
@@ -479,5 +518,59 @@ mod tests {
             assert!(safe_join(root, "com9.").is_err());
             assert!(safe_join(root, "console.txt").is_ok());
         }
+    }
+
+    // Win32 path parsing strips trailing dots and spaces from each component,
+    // so "..", ".. ", and "..." normalize to a parent traversal even though
+    // the literal strings differ. These must be rejected on every platform.
+    #[test]
+    fn safe_join_rejects_components_that_normalize_to_parent() {
+        let root = Path::new("out");
+        assert!(safe_join(root, "a/../../evil.txt").is_err());
+        assert!(safe_join(root, ".. /evil.txt").is_err());
+        assert!(safe_join(root, "a/... /evil.txt").is_err());
+        assert!(safe_join(root, "a/..../evil.txt").is_err());
+        assert!(safe_join(root, "..\\..\\evil.txt").is_err());
+        assert!(safe_join(root, "..../evil.txt").is_err());
+        assert!(safe_join(root, ". ./evil.txt").is_err());
+        // Names that merely end in dots or spaces are legal and must pass.
+        assert!(safe_join(root, "a/b.txt").is_ok());
+        assert!(safe_join(root, "dir /file.txt").is_ok());
+    }
+
+    // is_windows_reserved_name is pure string logic, so it is checked on every
+    // platform (not just Windows CI): the fixed device names plus COM/LPT ports
+    // written with ASCII digits and the superscript digits 1, 2, 3.
+    #[test]
+    fn is_windows_reserved_name_covers_ascii_and_superscript_ports() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("nul.txt"));
+        assert!(is_windows_reserved_name("PRN "));
+        assert!(is_windows_reserved_name("AUX.log"));
+        assert!(is_windows_reserved_name("COM1"));
+        assert!(is_windows_reserved_name("lpt9.txt"));
+        assert!(is_windows_reserved_name("COM\u{b9}"));
+        assert!(is_windows_reserved_name("com\u{b2}.txt"));
+        assert!(is_windows_reserved_name("LPT\u{b3} "));
+        // Not reserved: com0/LPT0, unrelated names, or ports out of range.
+        assert!(!is_windows_reserved_name("com0"));
+        assert!(!is_windows_reserved_name("console.txt"));
+        assert!(!is_windows_reserved_name("data\u{b9}"));
+        assert!(!is_windows_reserved_name("COMX"));
+    }
+
+    // Windows reserves COM/LPT device names written with the superscript
+    // digits 1, 2, 3 (U+00B9, U+00B2, U+00B3); an ASCII-only check misses them.
+    #[cfg(windows)]
+    #[test]
+    fn safe_join_windows_rejects_superscript_device_names() {
+        let root = Path::new("out");
+        assert!(safe_join(root, "COM\u{b9}").is_err());
+        assert!(safe_join(root, "lpt\u{b2}.txt").is_err());
+        assert!(safe_join(root, "com\u{b3} ").is_err());
+        assert!(safe_join(root, "sub/COM\u{b9}").is_err());
+        // com0 and unrelated names are not reserved and must pass.
+        assert!(safe_join(root, "com0.txt").is_ok());
+        assert!(safe_join(root, "data\u{b9}.txt").is_ok());
     }
 }
