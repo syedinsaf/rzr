@@ -142,6 +142,8 @@ rzr -n game.zip                 # dry run: list volumes, run pre-flight checks, 
 
 Output is written next to the archive in a folder named after it (`game.zip` → `game/`).
 
+Terminal output is colored when stderr is a terminal: errors are red, destructive `DELETED` warnings are yellow, and the in-place progress bar is cyan with a green freed-bytes count. Set `NO_COLOR` to disable colors, or `FORCE_COLOR` to enable them when piping. Piped output (logs, scripts) is always plain.
+
 **When to tune `chunk` and `ram`:** Leave both at their defaults for normal use. Lower `--chunk-size` (e.g. `16M` or `4M`) if free disk space is razor-thin so space is reclaimed more often, or raise it (`256M`–`512M`) on large NVMe archives with headroom to reduce punch syscalls. Lower `--ram-budget` (`16M`–`64M`) on low-RAM VMs/containers, or raise it (`512M`–`2G`) on high-RAM desktops for larger read-ahead/write-behind bursts.
 
 ### Options
