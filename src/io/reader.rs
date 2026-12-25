@@ -11,8 +11,10 @@
 //!
 //! Whole volumes are deleted as soon as they are exhausted.
 
+use crate::ProgressEvent;
+use crate::fmt_bytes;
+use crate::io::color;
 use crate::io::simd::stream_budget;
-use crate::{ProgressEvent, fmt_bytes};
 use crossbeam_channel::{Receiver, Sender, bounded, select};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Seek, SeekFrom, Write};
@@ -760,7 +762,11 @@ impl VolumeReader {
                         }
                         Err(e) if is_punch_unsupported(&e) => {
                             eprintln!(
-                                "\nnote: filesystem can't punch holes, using slower shift-and-truncate mode"
+                                "\n{}",
+                                color::wrap(
+                                    33,
+                                    "note: filesystem can't punch holes, using slower shift-and-truncate mode"
+                                )
                             );
                             self.mode = Mode::Shift;
                         }
@@ -845,7 +851,11 @@ impl VolumeReader {
                     }
                     Err(e) if is_punch_unsupported(&e) => {
                         eprintln!(
-                            "\nnote: filesystem can't punch holes, using slower shift-and-truncate mode"
+                            "\n{}",
+                            color::wrap(
+                                33,
+                                "note: filesystem can't punch holes, using slower shift-and-truncate mode"
+                            )
                         );
                         self.async_io = None;
                         self.async_cur_vol = None;
@@ -1046,6 +1056,15 @@ impl VolumeReader {
         self.last_report = now;
         self.last_bytes = self.read_total;
 
+        let frame = self.bar_frame(last, color::enabled());
+        eprint!("{frame}");
+        let _ = io::stderr().flush();
+    }
+
+    /// Build one progress-bar frame. `color_on` selects whether the bar and
+    /// the freed-bytes count carry SGR wrappers; the text layout is identical
+    /// either way (see `draw_bar_frame_is_plain_without_colors`).
+    fn bar_frame(&self, last: bool, color_on: bool) -> String {
         let frac = if self.total_size > 0 {
             (self.read_total as f64 / self.total_size as f64).min(1.0)
         } else {
@@ -1064,15 +1083,22 @@ impl VolumeReader {
         } else {
             "ETA --:--".to_string()
         };
-        eprint!(
-            "\r[{bar}] {:5.1}%  {} / {}  {}/s  {eta}  freed {}      ",
-            frac * 100.0,
-            fmt_bytes(self.read_total),
-            fmt_bytes(self.total_size),
-            fmt_bytes(self.speed as u64),
-            fmt_bytes(self.freed_total)
-        );
-        let _ = io::stderr().flush();
+        let wrap = |code: u8, text: String| -> String {
+            if color_on {
+                format!("\x1b[{code}m{text}\x1b[0m")
+            } else {
+                text
+            }
+        };
+        format!(
+            "\r{} {pct:5.1}%  {read} / {total}  {speed}/s  {eta}  {freed}      ",
+            wrap(36, format!("[{bar}]")),
+            pct = frac * 100.0,
+            read = fmt_bytes(self.read_total),
+            total = fmt_bytes(self.total_size),
+            speed = fmt_bytes(self.speed as u64),
+            freed = wrap(32, format!("freed {}", fmt_bytes(self.freed_total))),
+        )
     }
 }
 
@@ -1631,6 +1657,68 @@ mod tests {
         let mut p = std::env::temp_dir();
         p.push(format!("rzr_reader_test_{}_{name}", std::process::id()));
         p
+    }
+
+    /// The in-place bar frame must have the same text layout whether colors
+    /// are on or off: with colors off there must be no escape bytes at all,
+    /// and with colors on the only difference must be the two SGR wrappers
+    /// (cyan bar, green freed-count), each closed by a reset.
+    #[test]
+    fn draw_bar_frame_is_plain_without_colors() {
+        let r = VolumeReader {
+            vols: vec![],
+            next_vol: 0,
+            cur: None,
+            cur_vol_start: 0,
+            sparse_marked: false,
+            buf: Vec::new(),
+            chunk_size: 64 << 10,
+            pos: 0,
+            len: 0,
+            file_off: 0,
+            freed_to: 0,
+            safe_to_free: u64::MAX,
+            mode: Mode::Keep,
+            freed_total: 4096,
+            vols_deleted: 0,
+            read_total: 512,
+            total_size: 1024,
+            started: Instant::now(),
+            last_report: Instant::now(),
+            last_bytes: 0,
+            speed: 100.0,
+            tty: true,
+            next_mark: 10,
+            show_progress: true,
+            progress_tx: None,
+            async_io: None,
+            async_cur_vol: None,
+            async_eof: false,
+            punch_verified: false,
+            has_reclaimed: false,
+            on_first_reclaim: None,
+        };
+        let plain = r.bar_frame(true, false);
+        let colored = r.bar_frame(true, true);
+
+        assert!(!plain.contains('\u{1b}'), "plain frame contains ESC");
+        assert!(colored.contains("\u{1b}[36m"), "missing cyan bar start");
+        assert!(colored.contains("\u{1b}[32m"), "missing green freed start");
+        assert_eq!(
+            colored.matches("\u{1b}[0m").count(),
+            2,
+            "each colored segment must be reset exactly once"
+        );
+        // Stripping the two wrappers must reproduce the plain frame exactly.
+        let stripped = colored
+            .replace("\u{1b}[36m", "")
+            .replace("\u{1b}[32m", "")
+            .replace("\u{1b}[0m", "");
+        assert_eq!(stripped, plain);
+        // Sanity: read_total/total_size = 512/1024 -> 12 of 24 slots filled.
+        assert!(plain.contains(&"#".repeat(12)));
+        assert!(plain.contains("50.0%"));
+        assert!(plain.contains("freed 4.0 KiB"));
     }
 
     #[test]

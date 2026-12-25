@@ -2,7 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use mimalloc::MiMalloc;
 use rzr::{
-    ExtractOptions, ProbeOptions, ProbeReport, fmt_bytes, parse_bytes, probe_archive_with_options,
+    ExtractOptions, ProbeOptions, ProbeReport, fmt_bytes, io::color, parse_bytes,
+    probe_archive_with_options,
 };
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -201,11 +202,13 @@ fn run(o: Opts) -> Result<bool> {
             eprintln!("Source archive will be KEPT (--keep).");
         } else if probe.preflight_msg.contains("non-resumable") {
             eprintln!(
-                "These files will be DELETED as they are extracted (WARNING: this archive CANNOT be resumed if interrupted)."
+                "These files will be {} (WARNING: this archive CANNOT be resumed if interrupted).",
+                color::wrap(33, "DELETED as they are extracted")
             );
         } else {
             eprintln!(
-                "These files will be DELETED as they are extracted. Resumable checkpoints are saved to journal when supported."
+                "These files will be {} Resumable checkpoints are saved to journal when supported.",
+                color::wrap(33, "DELETED as they are extracted.")
             );
         }
         eprintln!("{}", probe.preflight_msg);
@@ -281,7 +284,7 @@ fn run(o: Opts) -> Result<bool> {
             Ok(true)
         }
         Err(e) => {
-            eprintln!("\nERROR: {e:#}");
+            eprintln!("\n{}", color::wrap(31, &format!("ERROR: {e:#}")));
             Ok(false)
         }
     }
@@ -293,7 +296,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("{}", color::wrap(31, &format!("error: {e:#}")));
             ExitCode::from(2)
         }
     }
