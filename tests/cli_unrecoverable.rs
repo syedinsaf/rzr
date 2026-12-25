@@ -82,8 +82,20 @@ fn y_without_flag_bails_on_unrecoverable_zip_before_touching_it() {
 
     // On filesystems without hole punching the ZIP falls back to the
     // resumable reverse mode, so there is nothing to gate there.
-    let probe = rzr::probe_archive_with_options(&zp, None, None, false, false, false, 64 << 20)
-        .expect("probe must succeed on a valid ZIP");
+    let probe = rzr::probe_archive_with_options(
+        &zp,
+        rzr::ProbeOptions {
+            password: None,
+            unrar_override: None,
+            keep: false,
+            ignore_space: false,
+            replace: false,
+            headroom: 64 << 20,
+            reverse: false,
+            no_punch: false,
+        },
+    )
+    .expect("probe must succeed on a valid ZIP");
     if !probe.preflight_msg.contains("non-resumable") {
         let _ = fs::remove_dir_all(&base);
         return;

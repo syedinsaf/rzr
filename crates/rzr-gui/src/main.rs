@@ -9,7 +9,8 @@ use gpui::{
 use gpui_platform::application;
 use mimalloc::MiMalloc;
 use rzr::{
-    ExtractOptions, ProbeReport, ProgressEvent, Summary, fmt_bytes, probe_archive_with_options,
+    ExtractOptions, ProbeOptions, ProbeReport, ProgressEvent, Summary, fmt_bytes,
+    probe_archive_with_options,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -18,8 +19,68 @@ use std::time::Duration;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// Decode console output from a child process (reg.exe) that writes in the
+/// current OEM codepage, not UTF-8. `decode_oem` maps OEM bytes to UTF-8;
+/// the Windows build plugs in MultiByteToWideChar(CP_OEMCP). Reading OEM
+/// bytes as UTF-8 mangles non-ASCII paths (e.g. C:\Users\Ünicode\...).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn decode_console_output(bytes: &[u8], decode_oem: impl FnOnce(&[u8]) -> Vec<u8>) -> String {
+    String::from_utf8_lossy(&decode_oem(bytes)).into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn decode_oem_cp(bytes: &[u8]) -> Vec<u8> {
+    const CP_OEMCP: u32 = 1;
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_string: *const u8,
+            cch_multi_byte: i32,
+            lp_wide_char_string: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    // First pass: how many UTF-16 units the conversion needs.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return bytes.to_vec();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has room for `needed` units and `bytes` is a valid buffer.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return bytes.to_vec();
+    }
+    wide.truncate(written as usize);
+    String::from_utf16_lossy(&wide).into_bytes()
+}
+
 #[cfg(target_os = "windows")]
 mod win_shell {
+    use crate::{decode_console_output, decode_oem_cp};
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -56,7 +117,9 @@ mod win_shell {
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        // reg.exe writes console output in the current OEM codepage; decode
+        // it so non-ASCII paths survive the round trip.
+        let text = decode_console_output(&out.stdout, decode_oem_cp);
         for line in text.lines() {
             if let Some((_, rest)) = line.split_once("REG_SZ") {
                 return Some(rest.trim().to_owned());
@@ -113,7 +176,9 @@ mod win_shell {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
                         let _ = uninstall();
-                        return Err(String::from_utf8_lossy(&o.stderr).trim().to_owned());
+                        return Err(decode_console_output(&o.stderr, decode_oem_cp)
+                            .trim()
+                            .to_owned());
                     }
                     Err(e) => {
                         let _ = uninstall();
@@ -147,7 +212,7 @@ mod win_shell {
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
+                decode_console_output(&o.stdout, decode_oem_cp)
                     .lines()
                     .find_map(|l| l.split_once("REG_SZ").map(|(_, r)| r.trim().to_owned()))
             })
@@ -502,6 +567,7 @@ impl RzrApp {
         let pw = (!self.password.is_empty()).then(|| self.password.clone());
         let keep = self.keep;
         let replace = self.replace;
+        let no_punch = self.no_punch;
         let headroom = CHUNK_PRESETS[self.chunk_idx].1 as u64;
         cx.notify();
 
@@ -510,12 +576,16 @@ impl RzrApp {
                 .background_spawn(async move {
                     probe_archive_with_options(
                         &path,
-                        pw.as_deref(),
-                        None,
-                        keep,
-                        false,
-                        replace,
-                        headroom,
+                        ProbeOptions {
+                            password: pw.as_deref(),
+                            unrar_override: None,
+                            keep,
+                            ignore_space: false,
+                            replace,
+                            headroom,
+                            reverse: false,
+                            no_punch,
+                        },
                     )
                 })
                 .await;
@@ -2289,6 +2359,42 @@ fn main() {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    // reg.exe writes console output in the current OEM codepage, not UTF-8,
+    // so non-ASCII paths (e.g. C:\Users\Ünicode\rzr-gui.exe) get mojibake'd
+    // when the bytes are read as UTF-8. The decoder must map OEM bytes
+    // through the active codepage instead. This pure helper runs on every
+    // platform so the decoding logic is verified on Linux CI too; the
+    // Windows build plugs in MultiByteToWideChar(CP_OEMCP).
+    #[test]
+    fn decode_console_output_maps_oem_bytes_via_the_codepage() {
+        // CP437 (en-US OEM): 0x81 is the single-byte character U+00C1 (Á),
+        // which is 0xC3 0x81 in UTF-8. A faithful OEM decoder maps it to
+        // those two bytes; reading the raw OEM byte as UTF-8 mangles it.
+        let oem = [0x52u8, 0x5a, 0x52, 0x81];
+        let decoded = decode_console_output(&oem, |bytes| {
+            let mut out = Vec::new();
+            for &b in bytes {
+                match b {
+                    0x81 => out.extend_from_slice(&[0xC3, 0x81]), // CP437 0x81 -> U+00C1
+                    _ => out.push(b),
+                }
+            }
+            out
+        });
+        assert_eq!(decoded, "RZRÁ");
+
+        // The pre-fix behavior (read OEM bytes as UTF-8) mangles the same
+        // input, which is exactly the bug being fixed.
+        assert_ne!(String::from_utf8_lossy(&oem).to_string(), "RZRÁ");
+
+        // Pure ASCII passes through unchanged.
+        let ascii = b"HKCU\\Software\\Classes";
+        assert_eq!(
+            decode_console_output(ascii, |bytes| bytes.to_vec()),
+            "HKCU\\Software\\Classes"
+        );
+    }
 
     #[test]
     fn pw_error_classification() {

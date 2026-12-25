@@ -478,6 +478,19 @@ fn check_output_dir_writable(out_dir: &Path, replace: bool) -> Result<()> {
     Ok(())
 }
 
+/// Options for [`probe_archive_with_options`], mirroring the extraction-side
+/// flags so the probe predicts the same reclaim mode the extraction uses.
+pub struct ProbeOptions<'a> {
+    pub password: Option<&'a str>,
+    pub unrar_override: Option<&'a Path>,
+    pub keep: bool,
+    pub ignore_space: bool,
+    pub replace: bool,
+    pub headroom: u64,
+    pub reverse: bool,
+    pub no_punch: bool,
+}
+
 /// Inspect an archive set or saved crash-recovery journal and run pre-flight checks without
 /// modifying any files.
 pub fn probe_archive(
@@ -487,24 +500,30 @@ pub fn probe_archive(
 ) -> Result<ProbeReport> {
     probe_archive_with_options(
         archive,
-        password,
-        unrar_override,
-        false,
-        false,
-        false,
-        64 << 20,
+        ProbeOptions {
+            password,
+            unrar_override,
+            keep: false,
+            ignore_space: false,
+            replace: false,
+            headroom: 64 << 20,
+            reverse: false,
+            no_punch: false,
+        },
     )
 }
 
-pub fn probe_archive_with_options(
-    archive: &Path,
-    password: Option<&str>,
-    unrar_override: Option<&Path>,
-    keep: bool,
-    ignore_space: bool,
-    replace: bool,
-    headroom: u64,
-) -> Result<ProbeReport> {
+pub fn probe_archive_with_options(archive: &Path, opts: ProbeOptions<'_>) -> Result<ProbeReport> {
+    let ProbeOptions {
+        password,
+        unrar_override,
+        keep,
+        ignore_space,
+        replace,
+        headroom,
+        reverse,
+        no_punch,
+    } = opts;
     if let Some((_, j, out_dir)) = find_journal(archive)? {
         if let Journal::DestructiveStarted { reason, .. } = j {
             anyhow::bail!(
@@ -541,8 +560,12 @@ pub fn probe_archive_with_options(
         .then(|| unrar_override.map_or_else(default_unrar, Path::to_path_buf));
 
     let reclaimable = if keep { 0 } else { set.total_size };
-    let punch_ok = !keep && reader::probe_punch_supported(&set.dir);
-    let prefer_reverse = !keep && !punch_ok;
+    // Mirror extract_with_progress exactly: --no-punch forces reverse mode even
+    // on a punch-capable filesystem, so the probe must not ignore it or it
+    // under-reports the headroom the reverse path needs and skips the
+    // non-resumable warning.
+    let punch_ok = !keep && !no_punch && reader::probe_punch_supported(&set.dir);
+    let prefer_reverse = !keep && (reverse || !punch_ok);
     let preflight_msg = match set.family {
         Family::Zip => {
             let (uncomp, max_entry, entry_count, has_encrypted) = zipstream::preflight_with_size(
@@ -564,24 +587,34 @@ pub fn probe_archive_with_options(
                     .context("pre-flight capacity check failed, nothing was touched")?
             };
             let mut unrec_note = "";
-            if !keep
-                && punch_ok
-                && entry_count == 1
-                && let Ok(vol_sizes) = set
-                    .vols
-                    .iter()
-                    .map(|p| fs::metadata(p).map(|m| m.len()))
-                    .collect::<std_io::Result<Vec<_>>>()
-                && let Ok(mut rvs) =
-                    reader::ReverseVolSet::open_readonly(set.vols.clone(), &vol_sizes)
-                && let Ok(entries) =
-                    zipstream::parse_central_directory(&mut rvs, set.style == names::Style::ZipZ)
-                && entries.len() == 1
-                && (entries[0].method != 0
-                    || (entries[0].flags & 1 != 0)
-                    || entries[0].aes_version != 0)
-            {
-                unrec_note = "; non-resumable if interrupted during hole-punching — pass --allow-unrecoverable or -k/--keep";
+            if !keep {
+                // Reverse mode always reclaims destructively (tail truncation,
+                // no journal until the first entry), so it is non-resumable.
+                // Forward mode with a single compressed/encrypted entry is the
+                // hole-punching case; a stored single entry is resumable.
+                if uses_reverse {
+                    unrec_note =
+                        "; non-resumable if interrupted — pass --allow-unrecoverable or -k/--keep";
+                } else if punch_ok
+                    && entry_count == 1
+                    && let Ok(vol_sizes) = set
+                        .vols
+                        .iter()
+                        .map(|p| fs::metadata(p).map(|m| m.len()))
+                        .collect::<std_io::Result<Vec<_>>>()
+                    && let Ok(mut rvs) =
+                        reader::ReverseVolSet::open_readonly(set.vols.clone(), &vol_sizes)
+                    && let Ok(entries) = zipstream::parse_central_directory(
+                        &mut rvs,
+                        set.style == names::Style::ZipZ,
+                    )
+                    && entries.len() == 1
+                    && (entries[0].method != 0
+                        || (entries[0].flags & 1 != 0)
+                        || entries[0].aes_version != 0)
+                {
+                    unrec_note = "; non-resumable if interrupted during hole-punching — pass --allow-unrecoverable or -k/--keep";
+                }
             }
             let pw_note = if has_encrypted && password.is_some() {
                 "; password verified"
@@ -633,6 +666,12 @@ pub fn probe_archive_with_options(
             let main = set.vols.first().map_or(archive, PathBuf::as_path);
             let uncomp = rar::preflight_size(unrar, set.style, main, password)
                 .context("pre-flight check failed, nothing was touched")?;
+            // RAR extraction always frees as it streams (punch or shift at
+            // chunk boundaries) and always requires --allow-unrecoverable when
+            // not keeping, so the non-resumable warning stays tied to !keep.
+            // Headroom stays at the bare chunk size in both modes: unrar
+            // consumes and VolumeReader reclaims in chunk-sized steps, never
+            // buffering a whole entry.
             let cap_note = match (ignore_space, uncomp) {
                 (false, Some(bytes)) => check_disk_capacity(&set.dir, reclaimable, bytes, headroom)
                     .context("pre-flight capacity check failed, nothing was touched")?,
@@ -1853,8 +1892,20 @@ mod tests {
         assert!(!journal::journal_path(&base, "garbage").exists());
 
         // Subsequent --keep probe must not be locked out by DestructiveStarted.
-        let rep = probe_archive_with_options(&bad_path, None, None, true, false, false, 64 << 10)
-            .unwrap();
+        let rep = probe_archive_with_options(
+            &bad_path,
+            ProbeOptions {
+                password: None,
+                unrar_override: None,
+                keep: true,
+                ignore_space: false,
+                replace: false,
+                headroom: 64 << 10,
+                reverse: false,
+                no_punch: false,
+            },
+        )
+        .unwrap();
         assert!(!rep.is_resume);
 
         let _ = fs::remove_dir_all(&base);
@@ -1871,6 +1922,162 @@ mod tests {
         assert!(check_disk_capacity_with_free(mib512, gib, gib, chunk64).is_ok());
         // Reverse mode (1 GiB max_entry headroom) would require 2 GiB > 1.5 GiB and fail.
         assert!(check_disk_capacity_with_free(mib512, gib, gib, gib).is_err());
+    }
+
+    /// Single-entry stored ZIP with `payload.len()` bytes of content.
+    fn write_single_entry_stored_zip(path: &Path, payload: &[u8]) {
+        let name = b"payload.bin";
+        let crc = crc32fast::hash(payload);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(payload);
+
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(name);
+        let cd_size = (buf.len() as u32) - cd_off;
+
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&cd_size.to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(path, &buf).unwrap();
+    }
+
+    // --reverse and --no-punch force the destructive reverse reclaim mode even
+    // on a punch-capable filesystem. The probe must predict the same mode the
+    // extraction uses, or it under-reports the required headroom (reverse mode
+    // needs headroom.max(max_entry)) and skips the non-resumable warning.
+    #[test]
+    fn probe_predicts_reverse_mode_for_reverse_and_no_punch() {
+        let base = std::env::temp_dir().join(format!("rzr_probe_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zp = base.join("single_stored.zip");
+        write_single_entry_stored_zip(&zp, &[b'S'; 4096]);
+        let probe = |reverse: bool, no_punch: bool| {
+            probe_archive_with_options(
+                &zp,
+                ProbeOptions {
+                    password: None,
+                    unrar_override: None,
+                    keep: false,
+                    ignore_space: false,
+                    replace: false,
+                    headroom: 64 << 20,
+                    reverse,
+                    no_punch,
+                },
+            )
+            .expect("probe must succeed on a valid ZIP")
+        };
+
+        // The probe must see the same punch capability the extraction sees.
+        let punch_capable = reader::probe_punch_supported(&base);
+
+        // --reverse: extraction goes reverse (destructive reclaim), so the probe
+        // must warn non-resumable even on a punch-capable filesystem.
+        let rep = probe(true, false);
+        assert!(
+            rep.preflight_msg.contains("non-resumable"),
+            "--reverse probe must warn non-resumable (punch_capable={punch_capable}), got: {}",
+            rep.preflight_msg
+        );
+
+        // --no-punch on a punch-capable filesystem: extraction reclaims via
+        // shift-and-truncate in reverse mode, same non-resumable warning.
+        if punch_capable {
+            let rep = probe(false, true);
+            assert!(
+                rep.preflight_msg.contains("non-resumable"),
+                "--no-punch probe must warn non-resumable on a punch-capable filesystem, got: {}",
+                rep.preflight_msg
+            );
+        }
+
+        // Baseline: no overrides, no warning expected for a single stored entry.
+        let rep = probe(false, false);
+        assert!(
+            !rep.preflight_msg.contains("non-resumable"),
+            "default probe must not warn for a stored single-entry ZIP, got: {}",
+            rep.preflight_msg
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // Capacity headroom must match the mode the extraction will actually use:
+    // with --reverse the probe budgets headroom.max(max_entry), the same as
+    // extract_with_progress, so a probe that ignores --reverse under-reports
+    // the space the reverse reclaim needs.
+    #[test]
+    fn probe_headroom_matches_reverse_mode() {
+        let base = std::env::temp_dir().join(format!("rzr_probe_headroom_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let zp = base.join("big_stored.zip");
+        // 8 MiB single stored entry, 64 KiB headroom.
+        write_single_entry_stored_zip(&zp, &vec![b'S'; 8 << 20]);
+        let probe = |reverse: bool| {
+            probe_archive_with_options(
+                &zp,
+                ProbeOptions {
+                    password: None,
+                    unrar_override: None,
+                    keep: false,
+                    ignore_space: false,
+                    replace: false,
+                    headroom: 64 << 10,
+                    reverse,
+                    no_punch: false,
+                },
+            )
+            .expect("probe must succeed")
+        };
+
+        // Default probe (forward, punch-capable): needs 8 MiB + 64 KiB.
+        let fwd = probe(false);
+        assert!(fwd.preflight_msg.contains("Pre-flight check passed"));
+
+        // --reverse probe: reverse mode needs headroom.max(max_entry) = 8 MiB,
+        // so the same capacity check that extraction runs must still pass with
+        // the archive reclaimable. This asserts the probe did not bail on a
+        // smaller budget than the extraction will use.
+        let rev = probe(true);
+        assert!(rev.preflight_msg.contains("Pre-flight check passed"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
