@@ -4,9 +4,9 @@ default-members = ["."]
 
 [package]
 name = "rzr"
-version = "0.9.5"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 authors = ["Syed Insaf <syedinsaf@proton.me>"]
 description = "RZR: Extract huge ZIP/RAR/7z/TAR archives on a nearly-full disk by freeing each part as soon as it has been extracted"
 repository = "https://github.com/syedinsaf/rzr"

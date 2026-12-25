@@ -85,7 +85,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 
 ## Download & Verify
 
-Prebuilt CLI (`rzr-0.9.5-<platform>`) and desktop GUI (`rzr-gui-0.9.5-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+Prebuilt CLI (`rzr-1.0.0-<platform>`) and desktop GUI (`rzr-gui-1.0.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
 
 - **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
 - **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
@@ -112,7 +112,7 @@ On VMs without a hardware GPU, install `vulkan-swrast` (Arch) or `mesa-vulkan-dr
 
 ## Build
 
-Requires Rust (`rust-version = 1.100`, edition 2024):
+Requires Rust (`rust-version = 1.101`, edition 2024):
 
 ```sh
 # CLI only
