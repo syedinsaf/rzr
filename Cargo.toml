@@ -62,6 +62,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 debug = false
+trim-paths = "object"
 panic = "abort"
 overflow-checks = true
 incremental = false
