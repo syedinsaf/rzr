@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
 use mimalloc::MiMalloc;
-use rzr::{ExtractOptions, ProbeReport, fmt_bytes, parse_bytes, probe_archive_with_options};
+use rzr::{
+    ExtractOptions, ProbeOptions, ProbeReport, fmt_bytes, parse_bytes, probe_archive_with_options,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -158,12 +160,16 @@ fn run(o: Opts) -> Result<bool> {
 
     let probe = probe_archive_with_options(
         &archive,
-        password.as_deref(),
-        o.unrar.as_deref(),
-        o.keep,
-        o.ignore_space,
-        o.replace,
-        o.chunk as u64,
+        ProbeOptions {
+            password: password.as_deref(),
+            unrar_override: o.unrar.as_deref(),
+            keep: o.keep,
+            ignore_space: o.ignore_space,
+            replace: o.replace,
+            headroom: o.chunk as u64,
+            reverse: o.reverse,
+            no_punch: o.no_punch,
+        },
     )?;
 
     if probe.is_resume {
