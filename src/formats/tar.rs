@@ -29,6 +29,16 @@ fn apply_unix_mode(path: &Path, mode: u32) {
     }
 }
 
+/// Apply recorded directory modes shallowest-first, so a mode change on a parent
+/// cannot be clobbered by a later chmod on a child that did not exist yet.
+fn apply_dir_modes(modes: &[(PathBuf, u32)]) {
+    let mut sorted: Vec<&(PathBuf, u32)> = modes.iter().collect();
+    sorted.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, mode) in sorted {
+        apply_unix_mode(dir, *mode);
+    }
+}
+
 fn create_symlink_safe(target: &Path, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -63,13 +73,13 @@ fn create_symlink_safe(target: &Path, dest: &Path) -> Result<()> {
 fn ensure_no_symlink_ancestors(out: &Path, path: &Path, check_leaf: bool) -> Result<()> {
     let rel = path.strip_prefix(out).unwrap_or(path);
     let mut cur = out.to_path_buf();
-    let comps: Vec<_> = rel.components().collect();
+    let total = rel.components().count();
     let limit = if check_leaf {
-        comps.len()
+        total
     } else {
-        comps.len().saturating_sub(1)
+        total.saturating_sub(1)
     };
-    for comp in comps.into_iter().take(limit) {
+    for comp in rel.components().take(limit) {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur)
             && meta.file_type().is_symlink()
@@ -153,6 +163,40 @@ fn check_pax_sparse<R: Read>(ent: &mut tar::Entry<'_, R>, raw_path: &str) -> Res
     Ok(())
 }
 
+/// Reject entry types that destructive extraction cannot represent safely. Shared by every
+/// scan/extract path so the four of them cannot drift apart on what they refuse.
+fn reject_unsafe_entry(etype: EntryType, raw_path: &str) -> Result<()> {
+    if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
+        bail!("{raw_path}: special device/FIFO tar entries are not supported in destructive mode");
+    }
+    if etype.is_gnu_sparse() {
+        bail!(
+            "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
+        );
+    }
+    Ok(())
+}
+
+/// Wrap `r` in the decompressor matching `comp`. Kept in one place because the same
+/// dispatch is needed by every entry point that reads a (possibly compressed) TAR stream.
+fn open_tar_decoder<R: Read + std::io::BufRead>(
+    r: &mut R,
+    comp: TarCompression,
+) -> Result<Box<dyn Read + '_>> {
+    let src: Box<dyn Read + '_> = match comp {
+        TarCompression::None => Box::new(&mut *r),
+        TarCompression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&mut *r)),
+        TarCompression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(&mut *r)),
+        TarCompression::Xz => Box::new(lzma_rust2::XzReader::new(&mut *r, true)),
+        TarCompression::Lzma => Box::new(
+            lzma_rust2::LzmaReader::new_mem_limit(&mut *r, u32::MAX, None)
+                .map_err(|e| anyhow!("invalid LZMA stream: {e}"))?,
+        ),
+        TarCompression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(&mut *r)?),
+    };
+    Ok(src)
+}
+
 /// Pre-validate TAR stream entries (paths, symlinks, special files, PAX sparse) without writing or freeing.
 pub fn prevalidate_stream(vols: &[PathBuf], comp: TarCompression, out: &Path) -> Result<()> {
     let total_size: u64 = vols
@@ -162,33 +206,14 @@ pub fn prevalidate_stream(vols: &[PathBuf], comp: TarCompression, out: &Path) ->
         .into_iter()
         .sum();
     let mut rdr = VolumeReader::new_keep(vols.to_vec(), 256 << 10, total_size, false);
-    let src: Box<dyn Read + '_> = match comp {
-        TarCompression::None => Box::new(&mut rdr),
-        TarCompression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&mut rdr)),
-        TarCompression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(&mut rdr)),
-        TarCompression::Xz => Box::new(lzma_rust2::XzReader::new(&mut rdr, true)),
-        TarCompression::Lzma => Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(&mut rdr, u32::MAX, None)
-                .map_err(|e| anyhow!("invalid LZMA stream: {e}"))?,
-        ),
-        TarCompression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(&mut rdr)?),
-    };
+    let src = open_tar_decoder(&mut rdr, comp)?;
     let mut ar = Archive::new(src);
     for ent in ar.entries()? {
         let mut ent = ent?;
         let raw_path = ent.path()?.to_string_lossy().into_owned();
         let etype = ent.header().entry_type();
-        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
-            bail!(
-                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
-            );
-        }
+        reject_unsafe_entry(etype, &raw_path)?;
         check_pax_sparse(&mut ent, &raw_path)?;
-        if etype.is_gnu_sparse() {
-            bail!(
-                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
-            );
-        }
         if etype.is_dir() && is_dot_root(&raw_path) {
             continue;
         }
@@ -223,17 +248,7 @@ pub fn extract(
     let mut pipe = PipeWriter::new();
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
 
-    let src: Box<dyn Read + '_> = match comp {
-        TarCompression::None => Box::new(&mut *rdr),
-        TarCompression::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(&mut *rdr)),
-        TarCompression::Bzip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(&mut *rdr)),
-        TarCompression::Xz => Box::new(lzma_rust2::XzReader::new(&mut *rdr, true)),
-        TarCompression::Lzma => Box::new(
-            lzma_rust2::LzmaReader::new_mem_limit(&mut *rdr, u32::MAX, None)
-                .map_err(|e| anyhow!("invalid LZMA stream: {e}"))?,
-        ),
-        TarCompression::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(&mut *rdr)?),
-    };
+    let src = open_tar_decoder(rdr, comp)?;
 
     let mut ar = Archive::new(src);
     for ent in ar.entries()? {
@@ -241,17 +256,8 @@ pub fn extract(
         let raw_path = ent.path()?.to_string_lossy().into_owned();
         let etype = ent.header().entry_type();
 
-        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
-            bail!(
-                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
-            );
-        }
+        reject_unsafe_entry(etype, &raw_path)?;
         check_pax_sparse(&mut ent, &raw_path)?;
-        if etype.is_gnu_sparse() {
-            bail!(
-                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
-            );
-        }
 
         if etype.is_dir() && is_dot_root(&raw_path) {
             fs::create_dir_all(out)?;
@@ -343,10 +349,7 @@ pub fn extract(
     let mut inner = ar.into_inner();
     io::copy(&mut inner, &mut io::sink())?;
     pipe.finish_all()?;
-    deferred_dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
-    for (dir, mode) in deferred_dir_modes {
-        apply_unix_mode(&dir, mode);
-    }
+    apply_dir_modes(&deferred_dir_modes);
     sync_dir(out);
 
     Ok(sum)
@@ -369,17 +372,8 @@ pub fn preflight_size(vols: &[PathBuf]) -> Result<(u64, u64, usize)> {
         let mut ent = ent?;
         let raw_path = ent.path()?.to_string_lossy().into_owned();
         let etype = ent.header().entry_type();
-        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
-            bail!(
-                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
-            );
-        }
+        reject_unsafe_entry(etype, &raw_path)?;
         check_pax_sparse(&mut ent, &raw_path)?;
-        if etype.is_gnu_sparse() {
-            bail!(
-                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
-            );
-        }
         if !etype.is_dir() || !is_dot_root(&raw_path) {
             let dest = safe_join(Path::new("."), &raw_path)?;
             if etype == EntryType::Symlink {
@@ -425,17 +419,8 @@ pub fn scan_plain_tar(rvs: &mut ReverseVolSet) -> Result<Vec<TarEntryMeta>> {
         let header_off = next_group_start;
         next_group_start = padded_end;
 
-        if matches!(etype, EntryType::Fifo | EntryType::Char | EntryType::Block) {
-            bail!(
-                "{raw_path}: special device/FIFO tar entries are not supported in destructive mode"
-            );
-        }
+        reject_unsafe_entry(etype, &raw_path)?;
         check_pax_sparse(&mut ent, &raw_path)?;
-        if etype.is_gnu_sparse() {
-            bail!(
-                "{raw_path}: GNU sparse tar entries are not supported (expansion could fill the disk)"
-            );
-        }
         if matches!(etype, EntryType::Symlink | EntryType::Link) {
             // Plain TAR reverse mode cannot safely defer arbitrary links if truncated mid-way;
             // bail in scan_plain_tar so caller falls back to forward tar::extract.
@@ -487,9 +472,6 @@ pub fn extract_reverse(
             return Err(err);
         }
         entries.sort_by_key(|a| std::cmp::Reverse(a.header_global_off));
-        for e in &entries {
-            safe_join(out, &e.name)?;
-        }
         sync_dir(out);
         let j = Journal::ReverseTar {
             vol_paths: vol_paths.to_vec(),
@@ -570,15 +552,12 @@ pub fn extract_reverse(
     }
 
     rvs.delete_all()?;
-    let mut dir_modes: Vec<(PathBuf, u32)> = entries
+    let dir_modes: Vec<(PathBuf, u32)> = entries
         .iter()
         .filter(|e| e.is_dir)
         .filter_map(|e| safe_join(out, &e.name).ok().map(|p| (p, e.mode)))
         .collect();
-    dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
-    for (dir, mode) in dir_modes {
-        apply_unix_mode(&dir, mode);
-    }
+    apply_dir_modes(&dir_modes);
     journal::remove_journal(journal_path);
     Ok(sum)
 }

@@ -1,8 +1,8 @@
 [package]
 name = "rzr-gui"
-version = "0.9.5"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Experimental GPU-accelerated GUI for RZR powered by GPUI"
 license = "Apache-2.0"
 

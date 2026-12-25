@@ -107,8 +107,7 @@ impl UnrarGuard {
         let Some(child) = self.child.as_mut() else {
             bail!("unrar child already reaped");
         };
-        let status = child.wait()?;
-        Ok(status)
+        Ok(child.wait()?)
     }
 
     /// Kill unrar so it stops extracting at once. The child stays in place:
@@ -239,7 +238,7 @@ fn verify_rar_password(
     entry_name: &str,
     entry_size: u64,
 ) -> Result<()> {
-    if entry_size <= 64 * 1024 * 1024 {
+    if entry_size <= crate::formats::sevenz::FULL_VERIFY_LIMIT {
         let out = Command::new(unrar)
             .arg("t")
             .arg(format!("-p{pw}"))
@@ -1023,9 +1022,12 @@ esac
         })
     }
 
-    #[cfg(target_os = "linux")]
-    fn run_streamed_retrying_txtbsy(opts: &RarOpts<'_>) -> Result<()> {
-        let mut res = run_streamed(opts);
+    // Bounded ETXTBSY retry shared by every fake-unrar test entry point: the
+    // spawn can transiently fail with ETXTBSY while a previous test's child
+    // is still being reaped.
+    #[cfg(unix)]
+    fn retrying_txtbsy(mut f: impl FnMut() -> Result<()>) -> Result<()> {
+        let mut res = f();
         let mut attempts = 0;
         loop {
             let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
@@ -1034,23 +1036,18 @@ esac
             }
             attempts += 1;
             thread::sleep(Duration::from_millis(100));
-            res = run_streamed(opts);
+            res = f();
         }
     }
 
     #[cfg(target_os = "linux")]
+    fn run_streamed_retrying_txtbsy(opts: &RarOpts<'_>) -> Result<()> {
+        retrying_txtbsy(|| run_streamed(opts))
+    }
+
+    #[cfg(target_os = "linux")]
     fn run_multivol_retrying_txtbsy(opts: &RarOpts<'_>) -> Result<()> {
-        let mut res = run_multivol(opts);
-        let mut attempts = 0;
-        loop {
-            let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
-            if !retry {
-                return res;
-            }
-            attempts += 1;
-            thread::sleep(Duration::from_millis(100));
-            res = run_multivol(opts);
-        }
+        retrying_txtbsy(|| run_multivol(opts))
     }
 
     // Same bounded retry for the >64 MiB password probe, whose first
@@ -1063,17 +1060,7 @@ esac
         entry_name: &str,
         entry_size: u64,
     ) -> Result<()> {
-        let mut res = verify_rar_password(unrar, main, pw, entry_name, entry_size);
-        let mut attempts = 0;
-        loop {
-            let retry = res.as_ref().err().is_some_and(is_txtbsy) && attempts < 10;
-            if !retry {
-                return res;
-            }
-            attempts += 1;
-            thread::sleep(Duration::from_millis(100));
-            res = verify_rar_password(unrar, main, pw, entry_name, entry_size);
-        }
+        retrying_txtbsy(|| verify_rar_password(unrar, main, pw, entry_name, entry_size))
     }
 
     // A wrong password must stop unrar quickly, reap it, and leave the

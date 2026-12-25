@@ -4,6 +4,7 @@
 //!    multi-block `.7z` archives (on FAT32/exFAT or `--reverse`).
 
 use crate::fmt_bytes;
+use crate::io::color;
 use crate::io::journal::{self, Journal};
 use crate::io::reader::{
     ReverseVolSet, hint_sequential_file, is_punch_unsupported, punch_hole_range,
@@ -28,6 +29,11 @@ struct VolSlice {
     deleted: bool,
 }
 
+/// Entries at or below this size are verified by fully reading them during pre-flight;
+/// larger ones get a single-byte probe instead, since a full read would cost more I/O
+/// than the extraction itself. RAR uses the same threshold (see `rar::verify_rar_password`).
+pub(crate) const FULL_VERIFY_LIMIT: u64 = 64 << 20;
+
 /// Multi-volume `Read + Seek` source for `.7z` archives that stays read-only during header
 /// parsing (pre-flight) and punches consumed chunks / deletes finished volumes during extraction.
 struct SevenZSource {
@@ -35,8 +41,8 @@ struct SevenZSource {
     total_size: u64,
     pos: u64,
     freed_to: u64,
-    pub freed_total: u64,
-    pub vols_deleted: usize,
+    freed_total: u64,
+    vols_deleted: usize,
     chunk: u64,
     allow_punch: bool,
     keep: bool,
@@ -122,9 +128,7 @@ impl SevenZSource {
                 let local_start = self.freed_to.max(v.start) - v.start;
                 let local_end = target - v.start;
                 if local_end > local_start {
-                    if let Some(f) = v.file.take() {
-                        drop(f);
-                    }
+                    drop(v.file.take());
                     let mut sparse = v.sparse_marked;
                     let f = Self::open_vol(v, true)?;
                     let res =
@@ -141,7 +145,11 @@ impl SevenZSource {
                         Err(e) if is_punch_unsupported(&e) => {
                             if !self.warned_no_punch {
                                 eprintln!(
-                                    "\nnote: filesystem can't punch holes; 7z volumes will still be deleted as each volume completes"
+                                    "\n{}",
+                                    color::wrap(
+                                        33,
+                                        "note: filesystem can't punch holes; 7z volumes will still be deleted as each volume completes"
+                                    )
                                 );
                                 self.warned_no_punch = true;
                             }
@@ -251,7 +259,7 @@ pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64
             if entry.is_directory || entry.is_anti_item {
                 return Ok(true);
             }
-            if entry.size <= 64 * 1024 * 1024 {
+            if entry.size <= FULL_VERIFY_LIMIT {
                 io::copy(reader, &mut io::sink())?;
             } else {
                 let mut probe = [0u8; 64 * 1024];
@@ -385,8 +393,7 @@ pub fn extract_with_keep(
                 if entry.is_anti_item() {
                     return Ok(true);
                 }
-                let dest =
-                    safe_join(out, entry.name()).map_err(|e| io::Error::other(e.to_string()))?;
+                let dest = safe_join(out, entry.name()).map_err(io::Error::other)?;
                 if verbose {
                     eprintln!("\n  {}", entry.name());
                 }
@@ -399,8 +406,7 @@ pub fn extract_with_keep(
                     fs::create_dir_all(parent)?;
                 }
                 let decl_size = entry.size();
-                let file =
-                    create_output_file(&dest).map_err(|e| io::Error::other(e.to_string()))?;
+                let file = create_output_file(&dest).map_err(io::Error::other)?;
                 let mut sink = if decl_size >= PIPE_THRESHOLD {
                     pipe.begin_file_sized(file, decl_size)?;
                     OutSink::Pipelined(&mut pipe)
@@ -466,107 +472,92 @@ pub fn try_extract_reverse(
     resume: Option<Journal>,
 ) -> Result<Option<Summary>> {
     let pw = password.map_or_else(Password::empty, Password::from);
-    let (_sig_header, _next_header_off, _next_header, block_starts, completed_blocks, archive) =
-        if let Some(Journal::ReverseSevenZ {
+    let (block_starts, completed_blocks, archive) = if let Some(Journal::ReverseSevenZ {
+        sig_header,
+        next_header_off,
+        next_header,
+        block_starts,
+        completed_blocks,
+        header_pack_off,
+        header_pack,
+        ..
+    }) = resume
+    {
+        let mut cached = CachedHeaderSource {
             sig_header,
             next_header_off,
-            next_header,
-            block_starts,
-            completed_blocks,
+            next_header: next_header.clone(),
             header_pack_off,
             header_pack,
-            ..
-        }) = resume
-        {
-            let mut cached = CachedHeaderSource {
-                sig_header,
-                next_header_off,
-                next_header: next_header.clone(),
-                header_pack_off,
-                header_pack,
-                virtual_len: 32 + next_header_off + next_header.len() as u64,
-                pos: 0,
-            };
-            let ar = Archive::read(&mut cached, &pw).map_err(|e| anyhow!("{e}"))?;
-            (
-                sig_header,
-                next_header_off,
-                next_header,
-                block_starts,
-                completed_blocks,
-                ar,
-            )
-        } else {
-            let mut sig_header = [0u8; 32];
-            rvs.seek(SeekFrom::Start(0))?;
-            rvs.read_exact(&mut sig_header)?;
-            let next_header_off = u64::from_le_bytes(sig_header[12..20].try_into().unwrap());
-            let next_header_size = u64::from_le_bytes(sig_header[20..28].try_into().unwrap());
-            if next_header_size > 64 * 1024 * 1024 {
-                return Ok(None);
-            }
-            let mut next_header = vec![0u8; next_header_size as usize];
-            rvs.seek(SeekFrom::Start(32 + next_header_off))?;
-            rvs.read_exact(&mut next_header)?;
-
-            rvs.seek(SeekFrom::Start(0))?;
-            let ar = Archive::read(&mut *rvs, &pw).map_err(|e| anyhow!("{e}"))?;
-            if ar.blocks.len() <= 1 || ar.blocks.len() != ar.pack_sizes().len() {
-                return Ok(None);
-            }
-            // The encoded header's packed data lives between the end of the file pack data
-            // and the start header's property buffer. Reverse-mode truncation consumes it as
-            // extraction proceeds, so cache it in the journal; resume serves it from there
-            // to re-decode the header. Archives with a raw (uncompressed) header have an
-            // empty gap here and need no cache.
-            let total_pack: u64 = ar
-                .pack_sizes()
-                .iter()
-                .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
-                .unwrap_or(u64::MAX);
-            let file_data_end = 32u64
-                .saturating_add(ar.pack_pos())
-                .saturating_add(total_pack);
-            let nh_start = 32 + next_header_off;
-            let mut header_pack = Vec::new();
-            let mut header_pack_off = 0u64;
-            if nh_start > file_data_end {
-                let gap = nh_start - file_data_end;
-                if gap > 64 * 1024 * 1024 {
-                    return Ok(None);
-                }
-                header_pack_off = file_data_end;
-                header_pack = vec![0u8; gap as usize];
-                rvs.seek(SeekFrom::Start(file_data_end))?;
-                rvs.read_exact(&mut header_pack)?;
-            }
-            let mut off = 32 + ar.pack_pos();
-            let mut block_starts = Vec::with_capacity(ar.blocks.len());
-            for &sz in ar.pack_sizes() {
-                block_starts.push(off);
-                off += sz;
-            }
-            let j = Journal::ReverseSevenZ {
-                vol_paths: vol_paths.to_vec(),
-                vol_sizes: vol_sizes.to_vec(),
-                sig_header,
-                next_header_off,
-                next_header: next_header.clone(),
-                block_starts: block_starts.clone(),
-                completed_blocks: 0,
-                header_pack_off,
-                header_pack,
-            };
-            journal::save_reverse_init(journal_path, &j)?;
-            (
-                sig_header,
-                next_header_off,
-                next_header,
-                block_starts,
-                0,
-                ar,
-            )
+            virtual_len: 32 + next_header_off + next_header.len() as u64,
+            pos: 0,
         };
+        let ar = Archive::read(&mut cached, &pw).map_err(|e| anyhow!("{e}"))?;
+        (block_starts, completed_blocks, ar)
+    } else {
+        let mut sig_header = [0u8; 32];
+        rvs.seek(SeekFrom::Start(0))?;
+        rvs.read_exact(&mut sig_header)?;
+        let next_header_off = u64::from_le_bytes(sig_header[12..20].try_into().unwrap());
+        let next_header_size = u64::from_le_bytes(sig_header[20..28].try_into().unwrap());
+        if next_header_size > 64 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut next_header = vec![0u8; next_header_size as usize];
+        rvs.seek(SeekFrom::Start(32 + next_header_off))?;
+        rvs.read_exact(&mut next_header)?;
+
+        rvs.seek(SeekFrom::Start(0))?;
+        let ar = Archive::read(&mut *rvs, &pw).map_err(|e| anyhow!("{e}"))?;
+        if ar.blocks.len() <= 1 || ar.blocks.len() != ar.pack_sizes().len() {
+            return Ok(None);
+        }
+        // The encoded header's packed data lives between the end of the file pack data
+        // and the start header's property buffer. Reverse-mode truncation consumes it as
+        // extraction proceeds, so cache it in the journal; resume serves it from there
+        // to re-decode the header. Archives with a raw (uncompressed) header have an
+        // empty gap here and need no cache.
+        let total_pack: u64 = ar
+            .pack_sizes()
+            .iter()
+            .try_fold(0u64, |acc, &sz| acc.checked_add(sz))
+            .unwrap_or(u64::MAX);
+        let file_data_end = 32u64
+            .saturating_add(ar.pack_pos())
+            .saturating_add(total_pack);
+        let nh_start = 32 + next_header_off;
+        let mut header_pack = Vec::new();
+        let mut header_pack_off = 0u64;
+        if nh_start > file_data_end {
+            let gap = nh_start - file_data_end;
+            if gap > 64 * 1024 * 1024 {
+                return Ok(None);
+            }
+            header_pack_off = file_data_end;
+            header_pack = vec![0u8; gap as usize];
+            rvs.seek(SeekFrom::Start(file_data_end))?;
+            rvs.read_exact(&mut header_pack)?;
+        }
+        let mut off = 32 + ar.pack_pos();
+        let mut block_starts = Vec::with_capacity(ar.blocks.len());
+        for &sz in ar.pack_sizes() {
+            block_starts.push(off);
+            off += sz;
+        }
+        let j = Journal::ReverseSevenZ {
+            vol_paths: vol_paths.to_vec(),
+            vol_sizes: vol_sizes.to_vec(),
+            sig_header,
+            next_header_off,
+            next_header: next_header.clone(),
+            block_starts: block_starts.clone(),
+            completed_blocks: 0,
+            header_pack_off,
+            header_pack,
+        };
+        journal::save_reverse_init(journal_path, &j)?;
+        (block_starts, 0, ar)
+    };
 
     let mut sum = Summary::default();
     // Create all directories and streamless 0-byte files once upfront.
@@ -609,8 +600,7 @@ pub fn try_extract_reverse(
                     if entry.is_anti_item() {
                         return Ok(true);
                     }
-                    let dest = safe_join(out, entry.name())
-                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    let dest = safe_join(out, entry.name()).map_err(io::Error::other)?;
                     if verbose {
                         eprintln!("\n  {}", entry.name());
                     }
@@ -622,8 +612,7 @@ pub fn try_extract_reverse(
                         fs::create_dir_all(parent)?;
                     }
                     let decl_size = entry.size();
-                    let file =
-                        create_output_file(&dest).map_err(|e| io::Error::other(e.to_string()))?;
+                    let file = create_output_file(&dest).map_err(io::Error::other)?;
                     let mut out_w = BufWriter::with_capacity(
                         (decl_size as usize).clamp(4096, 1024 * 1024),
                         file,

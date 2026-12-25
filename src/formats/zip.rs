@@ -33,6 +33,29 @@ const SIG_EOCD64: u32 = 0x0606_4b50;
 const SIG_EOCD64_LOC: u32 = 0x0706_4b50;
 const SIG_DIGSIG: u32 = 0x0505_4b50;
 
+/// Scan `tail` backward for the end-of-central-directory record and return its offset.
+/// A candidate only counts when its declared comment length lands exactly at the end of
+/// `tail`, which rejects signature bytes that merely happen to occur inside entry data.
+fn find_eocd(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 22 {
+        return None;
+    }
+    for i in (0..=tail.len() - 22).rev() {
+        if tail[i..i + 4] == SIG_EOCD.to_le_bytes() {
+            let clen = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + clen == tail.len() {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// True when an entry name ends with a separator, i.e. it describes a directory.
+fn is_dir_name(name: &str) -> bool {
+    name.ends_with('/') || name.ends_with('\\')
+}
+
 #[derive(Clone, Copy)]
 struct AesInfo {
     version: u16, // 1 = AE-1 (verify CRC), 2 = AE-2 (CRC is 0, HMAC authenticates)
@@ -427,7 +450,7 @@ fn entry_forward(
     };
     hdr.validate(&name, pw)?;
 
-    let is_dir = name.ends_with('/') || name.ends_with('\\');
+    let is_dir = is_dir_name(&name);
     let dest = safe_join(out, &name)?;
     if verbose {
         eprintln!("\n  {name}");
@@ -538,19 +561,8 @@ pub fn parse_central_directory(
     let mut tail = vec![0u8; tail_len as usize];
     rvs.read_exact(&mut tail)?;
 
-    let mut found = None;
-    if tail.len() >= 22 {
-        for i in (0..=tail.len() - 22).rev() {
-            if tail[i..i + 4] == SIG_EOCD.to_le_bytes() {
-                let clen = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
-                if i + 22 + clen == tail.len() {
-                    found = Some(i);
-                    break;
-                }
-            }
-        }
-    }
-    let i = found.ok_or_else(|| anyhow!("no ZIP end-of-central-directory record found"))?;
+    let i =
+        find_eocd(&tail).ok_or_else(|| anyhow!("no ZIP end-of-central-directory record found"))?;
     let rec = &tail[i..];
     let mut cd_disk = u16::from_le_bytes([rec[6], rec[7]]) as u32;
     let mut cd_size = u32::from_le_bytes(rec[12..16].try_into().unwrap()) as u64;
@@ -719,7 +731,7 @@ pub fn extract_reverse(
 
     let mut sum = Summary::default();
     for e in &entries[..completed.min(entries.len())] {
-        if e.name.ends_with('/') || e.name.ends_with('\\') {
+        if is_dir_name(&e.name) {
             sum.dirs += 1;
         } else {
             sum.files += 1;
@@ -784,7 +796,7 @@ pub fn extract_reverse(
                     let lfh_elen = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
                     let data_off = e.global_lh_offset + 30 + lfh_nlen + lfh_elen;
 
-                    let is_dir = e.name.ends_with('/') || e.name.ends_with('\\');
+                    let is_dir = is_dir_name(&e.name);
                     let dest = safe_join(out, &e.name)?;
                     if verbose {
                         eprintln!("\n  {}", e.name);
@@ -875,7 +887,7 @@ pub fn extract_reverse(
     rvs.delete_all()?;
     let mut dir_modes: Vec<(PathBuf, u32)> = entries
         .iter()
-        .filter(|e| e.name.ends_with('/') || e.name.ends_with('\\'))
+        .filter(|e| is_dir_name(&e.name))
         .filter_map(|e| {
             let m = e.unix_mode?;
             safe_join(out, &e.name).ok().map(|p| (p, m))
@@ -1376,7 +1388,7 @@ fn crc_byte(crc: u32, b: u8) -> u32 {
     CRC_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Keys(u32, u32, u32);
 
 impl Keys {
@@ -1421,7 +1433,7 @@ impl<'a> Decrypt<'a> {
         let keys = Keys::new(pw);
         Decrypt {
             inner,
-            end_keys: keys.clone(),
+            end_keys: keys,
             keys,
             plain: Vec::with_capacity(64 * 1024),
             pos: 0,
@@ -1446,7 +1458,7 @@ impl BufRead for Decrypt<'_> {
             self.pos = 0;
             let src = self.inner.fill_buf()?;
             let n = src.len().min(64 * 1024);
-            let mut k = self.keys.clone();
+            let mut k = self.keys;
             self.plain.extend(src[..n].iter().map(|&b| k.decrypt(b)));
             self.end_keys = k;
         }
@@ -1456,7 +1468,7 @@ impl BufRead for Decrypt<'_> {
     fn consume(&mut self, amt: usize) {
         let amt = amt.min(self.plain.len() - self.pos);
         if self.pos + amt == self.plain.len() {
-            self.keys = self.end_keys.clone();
+            self.keys = self.end_keys;
         } else {
             for &c in &self.plain[self.pos..self.pos + amt] {
                 self.keys.update(c);
@@ -1479,19 +1491,7 @@ pub fn preflight(vols: &[PathBuf], split_z: bool) -> Result<()> {
     let mut tail = vec![0u8; tail_len as usize];
     f.read_exact(&mut tail)?;
 
-    let mut found = None;
-    if tail.len() >= 22 {
-        for i in (0..=tail.len() - 22).rev() {
-            if tail[i..i + 4] == SIG_EOCD.to_le_bytes() {
-                let clen = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
-                if i + 22 + clen == tail.len() {
-                    found = Some(i);
-                    break;
-                }
-            }
-        }
-    }
-    let i = found.ok_or_else(|| {
+    let i = find_eocd(&tail).ok_or_else(|| {
         anyhow!(
             "{}: no ZIP end-of-central-directory record found; the archive is incomplete, corrupt or not a ZIP",
             last.display()
@@ -1577,7 +1577,7 @@ pub fn preflight(vols: &[PathBuf], split_z: bool) -> Result<()> {
     Ok(())
 }
 
-/// Validate ZIP structure and return `(total_uncompressed, max_entry_uncompressed, entry_count)`.
+/// Verify an encrypted entry's password by decrypting its header/check bytes.
 fn verify_zip_password(
     rvs: &mut ReverseVolSet,
     entries: &[ZipEntryMeta],
@@ -1596,7 +1596,7 @@ fn verify_zip_password(
     rvs.seek(SeekFrom::Start(enc.global_lh_offset))?;
     let mut lh = [0u8; 30];
     rvs.read_exact(&mut lh)?;
-    if &lh[..4] != b"PK\x03\x04" {
+    if lh[..4] != SIG_LOCAL.to_le_bytes() {
         bail!("{}: invalid local file header", enc.name);
     }
     let name_len = u16::from_le_bytes([lh[26], lh[27]]) as i64;
@@ -1682,6 +1682,53 @@ pub fn preflight_with_size(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Append one Stored/Deflate entry (`data` with declared `csize`/`usize_`) to the
+    /// archive file and its central-directory record to `cd`. Shared by the tests that
+    /// hand-build ZIP fixtures so the header layouts cannot drift apart.
+    #[allow(clippy::too_many_arguments)]
+    fn write_ent(
+        f: &mut File,
+        cd: &mut Vec<u8>,
+        name: &[u8],
+        method: u16,
+        crc: u32,
+        csize: u32,
+        usize_: u32,
+        data: &[u8],
+    ) {
+        let off = f.stream_position().unwrap() as u32;
+        let mut lh = Vec::new();
+        lh.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+        lh.extend_from_slice(&20u16.to_le_bytes());
+        lh.extend_from_slice(&0x800u16.to_le_bytes());
+        lh.extend_from_slice(&method.to_le_bytes());
+        lh.extend_from_slice(&0u32.to_le_bytes());
+        lh.extend_from_slice(&crc.to_le_bytes());
+        lh.extend_from_slice(&csize.to_le_bytes());
+        lh.extend_from_slice(&usize_.to_le_bytes());
+        lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        lh.extend_from_slice(&0u16.to_le_bytes());
+        lh.extend_from_slice(name);
+        f.write_all(&lh).unwrap();
+        f.write_all(data).unwrap();
+
+        cd.extend_from_slice(&SIG_CD.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0x800u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&csize.to_le_bytes());
+        cd.extend_from_slice(&usize_.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(name);
+    }
 
     #[test]
     fn crc32_initial_resume_matches() {
@@ -1804,53 +1851,15 @@ mod tests {
         {
             let mut f = File::create(&zp).unwrap();
             let mut cd = Vec::new();
-            let write_ent = |f: &mut File,
-                             cd: &mut Vec<u8>,
-                             name: &[u8],
-                             method: u16,
-                             crc: u32,
-                             data: &[u8],
-                             usize_: u32| {
-                let off = f.stream_position().unwrap() as u32;
-                let mut lh = Vec::new();
-                lh.extend_from_slice(&SIG_LOCAL.to_le_bytes());
-                lh.extend_from_slice(&20u16.to_le_bytes());
-                lh.extend_from_slice(&0x800u16.to_le_bytes());
-                lh.extend_from_slice(&method.to_le_bytes());
-                lh.extend_from_slice(&0u32.to_le_bytes());
-                lh.extend_from_slice(&crc.to_le_bytes());
-                lh.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                lh.extend_from_slice(&usize_.to_le_bytes());
-                lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                lh.extend_from_slice(&0u16.to_le_bytes());
-                lh.extend_from_slice(name);
-                f.write_all(&lh).unwrap();
-                f.write_all(data).unwrap();
-
-                cd.extend_from_slice(&SIG_CD.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&0x800u16.to_le_bytes());
-                cd.extend_from_slice(&method.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&crc.to_le_bytes());
-                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                cd.extend_from_slice(&usize_.to_le_bytes());
-                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&off.to_le_bytes());
-                cd.extend_from_slice(name);
-            };
             write_ent(
                 &mut f,
                 &mut cd,
                 b"one.bin",
                 0,
                 crc32fast::hash(&p1),
-                &p1,
                 p1.len() as u32,
+                p1.len() as u32,
+                &p1,
             );
             write_ent(
                 &mut f,
@@ -1858,8 +1867,9 @@ mod tests {
                 b"two.bin",
                 8,
                 crc32fast::hash(&p2),
-                &p2_def,
+                p2_def.len() as u32,
                 p2.len() as u32,
+                &p2_def,
             );
             let cd_off = f.stream_position().unwrap() as u32;
             f.write_all(&cd).unwrap();
@@ -2252,46 +2262,6 @@ mod tests {
         {
             let mut f = File::create(&zp).unwrap();
             let mut cd = Vec::new();
-            let write_ent = |f: &mut File,
-                             cd: &mut Vec<u8>,
-                             name: &[u8],
-                             method: u16,
-                             crc: u32,
-                             csize: u32,
-                             usize_: u32,
-                             data: &[u8]| {
-                let off = f.stream_position().unwrap() as u32;
-                let mut lh = Vec::new();
-                lh.extend_from_slice(&SIG_LOCAL.to_le_bytes());
-                lh.extend_from_slice(&20u16.to_le_bytes());
-                lh.extend_from_slice(&0x800u16.to_le_bytes());
-                lh.extend_from_slice(&method.to_le_bytes());
-                lh.extend_from_slice(&0u32.to_le_bytes());
-                lh.extend_from_slice(&crc.to_le_bytes());
-                lh.extend_from_slice(&csize.to_le_bytes());
-                lh.extend_from_slice(&usize_.to_le_bytes());
-                lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                lh.extend_from_slice(&0u16.to_le_bytes());
-                lh.extend_from_slice(name);
-                f.write_all(&lh).unwrap();
-                f.write_all(data).unwrap();
-
-                cd.extend_from_slice(&SIG_CD.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&20u16.to_le_bytes());
-                cd.extend_from_slice(&0x800u16.to_le_bytes());
-                cd.extend_from_slice(&method.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&crc.to_le_bytes());
-                cd.extend_from_slice(&csize.to_le_bytes());
-                cd.extend_from_slice(&usize_.to_le_bytes());
-                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
-                cd.extend_from_slice(&off.to_le_bytes());
-                cd.extend_from_slice(name);
-            };
             write_ent(
                 &mut f,
                 &mut cd,

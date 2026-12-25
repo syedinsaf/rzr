@@ -4,9 +4,9 @@ default-members = ["."]
 
 [package]
 name = "rzr"
-version = "0.9.5"
+version = "1.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 authors = ["Syed Insaf <syedinsaf@proton.me>"]
 description = "RZR: Extract huge ZIP/RAR/7z/TAR archives on a nearly-full disk by freeing each part as soon as it has been extracted"
 repository = "https://github.com/syedinsaf/rzr"
@@ -25,7 +25,7 @@ exclude = [
 aes = "0.9"
 anyhow = "1.0"
 bzip2 = "0.6"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
 deflate64 = "0.1"
@@ -62,6 +62,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 debug = false
+trim-paths = "object"
 panic = "abort"
 overflow-checks = true
 incremental = false
