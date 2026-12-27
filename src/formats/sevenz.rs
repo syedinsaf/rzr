@@ -3,9 +3,11 @@
 //!  * Reverse block-by-block O(1) tail truncation (`set_len`) + crash-recovery journal for
 //!    multi-block `.7z` archives (on FAT32/exFAT or `--reverse`).
 
+use crate::ProgressEvent;
 use crate::fmt_bytes;
 use crate::io::color;
 use crate::io::journal::{self, Journal};
+use crate::io::progress::{LiveReporter, ProgressReporter};
 use crate::io::reader::{
     ReverseVolSet, hint_sequential_file, is_punch_unsupported, punch_hole_range,
 };
@@ -14,6 +16,7 @@ use crate::io::writer::{
     sync_dir,
 };
 use anyhow::{Context, Result, anyhow};
+use crossbeam_channel::Sender;
 use rayon::prelude::*;
 use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Password};
 use std::fs::{self, File, OpenOptions};
@@ -363,9 +366,19 @@ pub fn extract(
     password: Option<&str>,
     verbose: bool,
 ) -> Result<(Summary, u64, bool)> {
-    extract_with_keep(vols, chunk, allow_punch, false, out, password, verbose)
+    extract_with_keep(
+        vols,
+        chunk,
+        allow_punch,
+        false,
+        out,
+        password,
+        verbose,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn extract_with_keep(
     vols: &[PathBuf],
     chunk: usize,
@@ -374,6 +387,7 @@ pub fn extract_with_keep(
     out: &Path,
     password: Option<&str>,
     verbose: bool,
+    progress_tx: Option<Sender<ProgressEvent>>,
 ) -> Result<(Summary, u64, bool)> {
     let mut src = SevenZSource::open(vols, chunk, allow_punch, keep)?;
     let pw = password.map_or_else(Password::empty, Password::from);
@@ -381,6 +395,21 @@ pub fn extract_with_keep(
 
     let single_stream_blocks = archive.blocks.len() == archive.pack_sizes().len();
     src.punch_active = !keep && single_stream_blocks;
+
+    // Live progress is measured in uncompressed bytes written, against the sum
+    // of the declared file sizes in the header (the same total `preflight`
+    // reports). This fallback extractor has no chunk-boundary reclaim to
+    // report from, so this is what gives the GUI a live speed/ETA for
+    // single-block and multi-stream archives and for `--keep` runs, which
+    // never reach the reverse path.
+    let uncompressed_total: u64 = archive
+        .files
+        .iter()
+        .filter(|f| !f.is_directory && !f.is_anti_item)
+        .fold(0u64, |acc, f| acc.saturating_add(f.size));
+    let reporter =
+        std::cell::RefCell::new(ProgressReporter::new(progress_tx, uncompressed_total, 0));
+    let written_total = std::cell::RefCell::new(0u64);
 
     let mut reader = ArchiveReader::from_archive(archive, src, pw);
     let mut sum = Summary::default();
@@ -418,6 +447,8 @@ pub fn extract_with_keep(
                 };
 
                 let mut written = 0u64;
+                let mut since_report = 0u64;
+                let mut folded = 0u64;
                 loop {
                     let n = r.read(&mut scratch)?;
                     if n == 0 {
@@ -425,6 +456,17 @@ pub fn extract_with_keep(
                     }
                     sink.write_all(&scratch[..n])?;
                     written += n as u64;
+                    since_report += n as u64;
+                    if since_report >= 1 << 20 {
+                        since_report = 0;
+                        *written_total.borrow_mut() += written - folded;
+                        folded = written;
+                        reporter.borrow_mut().report(*written_total.borrow(), 0);
+                    }
+                }
+                if folded < written {
+                    *written_total.borrow_mut() += written - folded;
+                    reporter.borrow_mut().report(*written_total.borrow(), 0);
                 }
                 sink.finish()?;
                 sum.files += 1;
@@ -440,21 +482,29 @@ pub fn extract_with_keep(
     match res {
         Ok(()) => {
             src.finish()?;
+            reporter
+                .borrow_mut()
+                .finish(*written_total.borrow(), src.freed_total);
             if src.freed_total > 0 {
                 eprintln!("  freed {}", fmt_bytes(src.freed_total));
             }
             Ok((sum, src.freed_total, src.untouched()))
         }
-        Err(e) => Err(anyhow!("{e}")).with_context(|| {
-            if src.untouched() {
-                "extraction stopped before any part of the 7z archive was freed: archive is still intact".to_string()
-            } else {
-                format!(
-                    "extraction stopped after {} of the 7z archive had been freed",
-                    fmt_bytes(src.freed_total)
-                )
-            }
-        }),
+        Err(e) => {
+            reporter
+                .borrow_mut()
+                .finish(*written_total.borrow(), src.freed_total);
+            Err(anyhow!("{e}")).with_context(|| {
+                if src.untouched() {
+                    "extraction stopped before any part of the 7z archive was freed: archive is still intact".to_string()
+                } else {
+                    format!(
+                        "extraction stopped after {} of the 7z archive had been freed",
+                        fmt_bytes(src.freed_total)
+                    )
+                }
+            })
+        }
     }
 }
 
@@ -470,6 +520,7 @@ pub fn try_extract_reverse(
     password: Option<&str>,
     verbose: bool,
     resume: Option<Journal>,
+    progress_tx: Option<Sender<ProgressEvent>>,
 ) -> Result<Option<Summary>> {
     let pw = password.map_or_else(Password::empty, Password::from);
     let (block_starts, completed_blocks, archive) = if let Some(Journal::ReverseSevenZ {
@@ -583,18 +634,51 @@ pub fn try_extract_reverse(
     let workers = rayon::current_num_threads().max(1);
     let total_blocks = archive.blocks.len();
     let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
+    let total_size: u64 = vol_sizes.iter().sum();
+    // Blocks are consumed from the back, so a resume has already consumed
+    // everything from `block_starts[len - completed_blocks]` to the end.
+    let initial_done = if completed_blocks == 0 {
+        0
+    } else {
+        total_size.saturating_sub(block_starts[block_starts.len() - completed_blocks])
+    };
+    // LiveReporter so the bar moves inside a batch too: the batch-end
+    // report alone would make a 20-block archive show five leaps.
+    let reporter = std::sync::Arc::new(LiveReporter::new(progress_tx, total_size, initial_done));
 
+    // Cap batches at a few blocks (see zip.rs): `workers` blocks per batch
+    // would run a small archive as one batch with no live progress events.
+    let batch_cap = workers.min(4);
     let mut done_from_back = completed_blocks;
     while done_from_back < total_blocks {
-        let batch_end = (done_from_back + workers).min(total_blocks);
-        let batch_stats: Vec<(u64, u64)> = (done_from_back..batch_end)
+        let batch_end = (done_from_back + batch_cap).min(total_blocks);
+        // Blocks run tail-first, so a block completes into its own packed
+        // start; before it starts the archive is still down to the next
+        // block's packed start (or the archive end, for the last block).
+        // A block at fraction `f` implies the archive is down to
+        // `next_start - f * (next_start - block_starts[b])`, so `done`
+        // grows only as the block's bytes are actually decoded. The
+        // batch's checkpoint still carries the true cutoff.
+        let reporter = std::sync::Arc::clone(&reporter);
+        // Decode in parallel, durability in sequence: four workers syncing
+        // at once serialize on the filesystem's commit path (measured
+        // 0.4-1.9 s each on btrfs, vs ~50 ms solo), so the batch waited for
+        // the slowest sync before the next batch could start. Keeping the
+        // `File` handle and syncing entries one at a time after the decode
+        // join preserves the durability contract (every entry is durable
+        // before the journal save and truncation) without the contention.
+        // `BufWriter` (1 MiB cap) is dropped before the sync so its buffer
+        // is already flushed to the file.
+        let batch_stats: Vec<(u64, u64, Vec<File>)> = (done_from_back..batch_end)
             .into_par_iter()
-            .map(|idx| -> Result<(u64, u64)> {
+            .map(|idx| -> Result<(u64, u64, Vec<File>)> {
                 let block_idx = total_blocks - 1 - idx;
                 let mut local_rvs = ReverseVolSet::open_readonly(vols_pb.clone(), vol_sizes)?;
                 let mut local_scratch = vec![0u8; SCRATCH_SIZE];
                 let mut local_files = 0u64;
                 let mut local_bytes = 0u64;
+                let mut pending_syncs: Vec<File> = Vec::new();
+                let block_unpack = archive.blocks[block_idx].get_unpack_size();
                 let dec = BlockDecoder::new(1, block_idx, &archive, &pw, &mut local_rvs);
                 dec.for_each_entries(&mut |entry, r| {
                     if entry.is_anti_item() {
@@ -618,6 +702,27 @@ pub fn try_extract_reverse(
                         file,
                     );
                     let mut written = 0u64;
+                    let mut since_report = 0u64;
+                    // Report this entry's decoded bytes mapped onto its
+                    // block's packed span (same formula for in-loop and
+                    // end-of-entry reports). The BufWriter (1 MiB cap)
+                    // keeps this honest: reported bytes are on disk or in
+                    // a small buffer, not a write-behind pool. Nothing is
+                    // freed until the batch truncates.
+                    let report_entry = |written: u64| {
+                        if block_unpack == 0 {
+                            return;
+                        }
+                        let frac = written.min(block_unpack) as f64 / block_unpack as f64;
+                        let next_start = if block_idx + 1 < block_starts.len() {
+                            block_starts[block_idx + 1]
+                        } else {
+                            total_size
+                        };
+                        let implied_cutoff = next_start
+                            - (frac * (next_start as f64 - block_starts[block_idx] as f64)) as u64;
+                        reporter.report(total_size.saturating_sub(implied_cutoff), 0);
+                    };
                     loop {
                         let n = r.read(&mut local_scratch)?;
                         if n == 0 {
@@ -625,24 +730,34 @@ pub fn try_extract_reverse(
                         }
                         out_w.write_all(&local_scratch[..n])?;
                         written += n as u64;
+                        since_report += n as u64;
+                        if since_report >= 1 << 20 {
+                            since_report = 0;
+                            report_entry(written);
+                        }
                     }
+                    // Report the entry's final <1 MiB before flushing and
+                    // syncing: the next event would otherwise be the batch
+                    // checkpoint after all entries' sync_all calls, which
+                    // is exactly the "stuck" tail the GUI shows.
+                    report_entry(written);
                     out_w.flush()?;
-                    out_w
-                        .into_inner()
-                        .map_err(|err| err.into_error())?
-                        .sync_all()?;
+                    pending_syncs.push(out_w.into_inner().map_err(|err| err.into_error())?);
                     local_files += 1;
                     local_bytes += written;
                     Ok(true)
                 })
                 .map_err(|e| anyhow!("{e}"))?;
-                Ok((local_files, local_bytes))
+                Ok((local_files, local_bytes, pending_syncs))
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (f, b) in batch_stats {
+        for (f, b, mut pending_syncs) in batch_stats {
             sum.files += f;
             sum.bytes += b;
+            for file in pending_syncs.drain(..) {
+                file.sync_all()?;
+            }
         }
 
         sync_dir(out);
@@ -650,8 +765,13 @@ pub fn try_extract_reverse(
         journal::save_reverse_progress(journal_path, batch_end)?;
         rvs.truncate_to(block_starts[lowest_block_idx])?;
         done_from_back = batch_end;
+        reporter.checkpoint(
+            total_size.saturating_sub(block_starts[lowest_block_idx]),
+            rvs.reclaimed_total,
+        );
     }
     rvs.delete_all()?;
+    reporter.finish(total_size, rvs.reclaimed_total);
     journal::remove_journal(journal_path);
     Ok(Some(sum))
 }
@@ -777,7 +897,8 @@ mod tests {
         let out = base.join("out");
         fs::create_dir_all(&out).unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let res = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, None).unwrap();
+        let res =
+            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, None, None).unwrap();
         if let Some(sum) = res {
             assert_eq!(sum.files, 2);
             assert!(!p7z.exists());
@@ -833,7 +954,7 @@ mod tests {
         let bad_out = base.join("not_a_dir");
         fs::write(&bad_out, b"block me").unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let fresh = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None);
+        let fresh = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None);
         assert!(
             fresh.is_err(),
             "fresh run against an invalid output dir must fail; Ok(None) would mean the archive \n             is single-block and reverse mode never applied"
@@ -853,7 +974,7 @@ mod tests {
         let out = base.join("out");
         fs::create_dir_all(&out).unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j))
+        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j), None)
             .expect("resume from a fresh journal must succeed")
             .expect("multi-block archive should use reverse mode");
         assert_eq!(sum.files, N as u64);
@@ -907,7 +1028,10 @@ mod tests {
         let bad_out = base.join("not_a_dir");
         fs::write(&bad_out, b"block me").unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        assert!(try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None).is_err());
+        assert!(
+            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None)
+                .is_err()
+        );
         assert!(jp.exists());
 
         // Simulate a crash after N-1 blocks were extracted from the back: the archive is
@@ -936,7 +1060,7 @@ mod tests {
         // Resume must extract the single remaining block and finish cleanly.
         let j = journal::load(&jp).unwrap().expect("journal must load");
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j))
+        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j), None)
             .expect("resume after a partial crash must succeed")
             .expect("multi-block archive should use reverse mode");
         assert_eq!(sum.files, 1);
@@ -996,6 +1120,7 @@ mod tests {
                 &bad_out,
                 Some("pw123"),
                 false,
+                None,
                 None
             )
             .is_err()
@@ -1006,9 +1131,19 @@ mod tests {
         let out = base.join("out");
         fs::create_dir_all(&out).unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, Some("pw123"), false, Some(j))
-            .expect("resume of an encrypted-header archive must succeed")
-            .expect("multi-block archive should use reverse mode");
+        let sum = try_extract_reverse(
+            &mut rvs,
+            &jp,
+            &vp,
+            &vs,
+            &out,
+            Some("pw123"),
+            false,
+            Some(j),
+            None,
+        )
+        .expect("resume of an encrypted-header archive must succeed")
+        .expect("multi-block archive should use reverse mode");
         assert_eq!(sum.files, 5);
         for (i, payload) in payloads.iter().enumerate() {
             let name = format!("sec_{i}.bin");
@@ -1103,6 +1238,64 @@ mod tests {
         assert!(msg.contains("may be incorrect"), "unexpected: {msg}");
         assert!(!msg.contains("incorrect password"), "unexpected: {msg}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_with_keep_reports_live_progress() {
+        // Single-block archive: this is the fallback path that previously
+        // sent only a final `speed_bps: 0.0` event, so the GUI showed
+        // `0 B/s` / `--:--` for the whole run.
+        let base = std::env::temp_dir().join(format!("rzr_7z_progress_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let payload: Vec<u8> = (0..(3 << 20)).map(|i| (i % 233) as u8).collect();
+        let p7z = base.join("single.7z");
+        {
+            let mut w = ArchiveWriter::create(&p7z).unwrap();
+            w.push_archive_entry(ArchiveEntry::new_file("big.bin"), Some(payload.as_slice()))
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded::<crate::ProgressEvent>(64);
+        let (sum, _, _) = extract_with_keep(
+            std::slice::from_ref(&p7z),
+            64 << 10,
+            true,
+            true,
+            &out,
+            None,
+            false,
+            Some(tx),
+        )
+        .unwrap();
+        assert_eq!(sum.files, 1);
+        assert_eq!(fs::read(out.join("big.bin")).unwrap(), payload);
+        let events: Vec<(u64, u64, u64, f64)> = rx
+            .iter()
+            .filter_map(|ev| match ev {
+                crate::ProgressEvent::Progress {
+                    read_bytes,
+                    total_bytes,
+                    freed_bytes,
+                    speed_bps,
+                } => Some((read_bytes, total_bytes, freed_bytes, speed_bps)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            events.len() >= 2,
+            "expected an intermediate event plus a final one, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|(_, _, _, speed)| *speed > 0.0),
+            "expected a positive speed event, got {events:?}"
+        );
+        let (last_read, last_total, _, _) = events.last().unwrap();
+        assert_eq!(*last_read, payload.len() as u64);
+        assert_eq!(*last_total, payload.len() as u64);
         let _ = fs::remove_dir_all(&base);
     }
 }

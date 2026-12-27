@@ -914,15 +914,8 @@ pub fn extract_with_progress(
                         &out_dir,
                         pw.map(str::as_bytes),
                         opts.verbose,
+                        progress_tx.clone(),
                     )?;
-                    if let Some(ref tx) = progress_tx {
-                        let _ = tx.try_send(ProgressEvent::Progress {
-                            read_bytes: set.total_size,
-                            total_bytes: set.total_size,
-                            freed_bytes: set.total_size,
-                            speed_bps: 0.0,
-                        });
-                    }
                     return Ok(sum);
                 }
                 if punch_ok
@@ -1004,15 +997,8 @@ pub fn extract_with_progress(
                         &vol_sizes,
                         &out_dir,
                         opts.verbose,
+                        progress_tx.clone(),
                     )?;
-                    if let Some(ref tx) = progress_tx {
-                        let _ = tx.try_send(ProgressEvent::Progress {
-                            read_bytes: set.total_size,
-                            total_bytes: set.total_size,
-                            freed_bytes: set.total_size,
-                            speed_bps: 0.0,
-                        });
-                    }
                     return Ok(sum);
                 }
             }
@@ -1080,15 +1066,8 @@ pub fn extract_with_progress(
                     pw,
                     opts.verbose,
                     None,
+                    progress_tx.clone(),
                 )? {
-                    if let Some(ref tx) = progress_tx {
-                        let _ = tx.try_send(ProgressEvent::Progress {
-                            read_bytes: set.total_size,
-                            total_bytes: set.total_size,
-                            freed_bytes: set.total_size,
-                            speed_bps: 0.0,
-                        });
-                    }
                     return Ok(sum);
                 }
             } else {
@@ -1102,15 +1081,11 @@ pub fn extract_with_progress(
                 &out_dir,
                 pw,
                 opts.verbose,
+                progress_tx.clone(),
             )?;
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.try_send(ProgressEvent::Progress {
-                    read_bytes: set.total_size,
-                    total_bytes: set.total_size,
-                    freed_bytes: set.total_size,
-                    speed_bps: 0.0,
-                });
-            }
+            // The fallback extractor reports live progress itself (uncompressed
+            // bytes written) and emits a final event on completion, so there
+            // is no synthetic `speed_bps: 0.0` event here anymore.
             Ok(sum)
         }
         Family::Rar => {
@@ -1242,7 +1217,6 @@ fn run_resume(
 ) -> Result<Summary> {
     fs::create_dir_all(out_dir)?;
     let (vpaths, vsizes) = journal_vols(&j);
-    let total_orig: u64 = vsizes.iter().sum();
     let vols: Vec<PathBuf> = vpaths.iter().map(PathBuf::from).collect();
     let vpaths_owned = vpaths.to_vec();
     let vsizes_owned = vsizes.to_vec();
@@ -1264,15 +1238,8 @@ fn run_resume(
                 out_dir,
                 pw.map(str::as_bytes),
                 opts.verbose,
+                progress_tx.clone(),
             )?;
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.try_send(ProgressEvent::Progress {
-                    read_bytes: total_orig,
-                    total_bytes: total_orig,
-                    freed_bytes: total_orig,
-                    speed_bps: 0.0,
-                });
-            }
             Ok(sum)
         }
         Journal::ForwardZip {
@@ -1333,15 +1300,8 @@ fn run_resume(
                 &vsizes_owned,
                 out_dir,
                 opts.verbose,
+                progress_tx.clone(),
             )?;
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.try_send(ProgressEvent::Progress {
-                    read_bytes: total_orig,
-                    total_bytes: total_orig,
-                    freed_bytes: total_orig,
-                    speed_bps: 0.0,
-                });
-            }
             Ok(sum)
         }
         j @ Journal::ReverseSevenZ { .. } => {
@@ -1355,16 +1315,9 @@ fn run_resume(
                 pw,
                 opts.verbose,
                 Some(j),
+                progress_tx.clone(),
             )?
             .ok_or_else(|| anyhow::anyhow!("7z reverse resume failed"))?;
-            if let Some(ref tx) = progress_tx {
-                let _ = tx.try_send(ProgressEvent::Progress {
-                    read_bytes: total_orig,
-                    total_bytes: total_orig,
-                    freed_bytes: total_orig,
-                    speed_bps: 0.0,
-                });
-            }
             Ok(sum)
         }
         Journal::DestructiveStarted { reason, .. } => {
