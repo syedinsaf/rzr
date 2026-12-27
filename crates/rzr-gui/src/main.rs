@@ -814,7 +814,13 @@ impl RzrApp {
                 speed_bps,
             } => {
                 self.read_bytes = read_bytes;
-                self.total_bytes = total_bytes.max(self.total_bytes);
+                // Adopt the emitter's total outright rather than taking the
+                // max: the 7z fallback reports uncompressed totals, which
+                // can be larger than the compressed `total_size` seeded by
+                // the probe, and a stale max would leave the bar just short
+                // of 100% and the ETA denominator wrong. Every emitter sends
+                // a consistent total for the duration of a run.
+                self.total_bytes = total_bytes;
                 self.freed_bytes = freed_bytes;
                 if speed_bps > 0.0 {
                     self.speed_bps = speed_bps;
