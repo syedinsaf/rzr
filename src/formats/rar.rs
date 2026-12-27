@@ -9,6 +9,7 @@
 //!   `.rar.001` reassembly.
 
 use crate::formats::names::Style;
+use crate::io::progress::ProgressReporter;
 use crate::io::reader::VolumeReader;
 use crate::{ProgressEvent, fmt_bytes};
 use anyhow::{Context, Result, bail};
@@ -524,6 +525,7 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
     let mut read_bytes = 0u64;
     let mut freed_bytes = 0u64;
     let mut raw = Vec::new();
+    let mut reporter = ProgressReporter::new(opts.progress_tx.cloned(), opts.total_size, 0);
     loop {
         raw.clear();
         // unrar redraws progress with \r / \b, so split on \n only and search inside the line
@@ -572,14 +574,7 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
                             fs_remove(&prev)?;
                             freed_bytes += sz;
                         }
-                        if let Some(tx) = opts.progress_tx {
-                            let _ = tx.try_send(ProgressEvent::Progress {
-                                read_bytes,
-                                total_bytes: opts.total_size,
-                                freed_bytes,
-                                speed_bps: 0.0,
-                            });
-                        }
+                        reporter.report(read_bytes, freed_bytes);
                     }
                 }
                 Some(_) => {}
@@ -613,16 +608,13 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
     if !opts.keep
         && let Some(last) = current
     {
+        // Capture the size before removal; reading it afterwards would
+        // report 0 for the final volume.
+        let last_sz = std::fs::metadata(&last).map_or(0, |m| m.len());
         fs_remove(&last)?;
+        freed_bytes += last_sz;
     }
-    if let Some(tx) = opts.progress_tx {
-        let _ = tx.try_send(ProgressEvent::Progress {
-            read_bytes: opts.total_size,
-            total_bytes: opts.total_size,
-            freed_bytes: if opts.keep { 0 } else { opts.total_size },
-            speed_bps: 0.0,
-        });
-    }
+    reporter.finish(opts.total_size, freed_bytes);
     if !opts.keep {
         let left: Vec<_> = opts.vols.iter().filter(|v| v.exists()).collect();
         if !left.is_empty() {

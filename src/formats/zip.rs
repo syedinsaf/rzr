@@ -5,7 +5,9 @@
 //!    entry backward using the Central Directory and shrinks the archive with `set_len()`,
 //!    with full atomic crash-recovery journaling).
 
+use crate::ProgressEvent;
 use crate::io::journal::{self, Journal, ZipEntryMeta};
+use crate::io::progress::LiveReporter;
 use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::simd::xor_in_place;
 use crate::io::writer::{
@@ -15,6 +17,7 @@ use crate::io::writer::{
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use anyhow::{Context, Result, anyhow, bail};
+use crossbeam_channel::Sender;
 use hmac::{Hmac, Mac};
 use rayon::prelude::*;
 use sha1::Sha1;
@@ -697,6 +700,7 @@ pub fn extract_reverse(
     out: &Path,
     password: Option<&[u8]>,
     verbose: bool,
+    progress_tx: Option<Sender<ProgressEvent>>,
 ) -> Result<Summary> {
     if completed == 0 {
         let mut seen = std::collections::HashSet::new();
@@ -744,21 +748,40 @@ pub fn extract_reverse(
     let total_entries = entries.len();
     let mut done = completed;
     const BATCH_BYTE_BUDGET: u64 = 64 << 20;
+    let total_size: u64 = vol_sizes.iter().sum();
+    let initial_done = if completed == 0 {
+        0
+    } else {
+        total_size.saturating_sub(entries[completed - 1].global_lh_offset)
+    };
+    // LiveReporter so the bar moves inside a batch too (see sevenz.rs).
+    let reporter = std::sync::Arc::new(LiveReporter::new(progress_tx, total_size, initial_done));
 
+    // Cap the batch at a few entries instead of `workers`: batching `workers`
+    // entries at once (32 on this class of machine) would let a whole
+    // 20-entry archive run as a single batch, so the progress reporter only
+    // fires once at completion and the GUI never shows a live speed. Smaller
+    // batches keep the extractor's parallelism while reporting every few
+    // entries, which is what makes Speed/ETA visible.
+    let batch_cap = workers.min(4);
     while done < total_entries {
-        let mut batch_end = (done + workers).min(total_entries);
+        let mut batch_end = (done + batch_cap).min(total_entries);
         let mut batch_bytes: u64 = entries[done..batch_end].iter().map(|e| e.csize).sum();
         while batch_end < total_entries
             && batch_bytes < BATCH_BYTE_BUDGET
-            && (batch_end - done) < 512
+            && (batch_end - done) < batch_cap.saturating_mul(128)
         {
             batch_bytes = batch_bytes.saturating_add(entries[batch_end].csize);
             batch_end += 1;
         }
 
-        let batch_stats: Vec<(u64, u64, u64)> = (done..batch_end)
-            .into_par_iter()
-            .map_init(
+        // Pending syncs are deferred until after the batch joins so
+        // concurrent sync_all calls do not serialize on the filesystem
+        // commit path (see sevenz.rs). Each entry keeps its mode to apply
+        // after its own sync, as before.
+        type BatchResult = (u64, u64, u64, Option<(PathBuf, Option<u32>, File)>);
+        let reporter = std::sync::Arc::clone(&reporter);
+        let batch_stats: Vec<BatchResult> = (done..batch_end).into_par_iter().map_init(
                 || -> (
                     Option<ReverseVolSet>,
                     Vec<u8>,
@@ -770,7 +793,7 @@ pub fn extract_reverse(
                         std::collections::HashSet::new(),
                     )
                 },
-                |(rvs_opt, scratch, seen_dirs), idx| -> Result<(u64, u64, u64)> {
+                |(rvs_opt, scratch, seen_dirs), idx| -> Result<BatchResult> {
                     let local_rvs = match rvs_opt.as_mut() {
                         Some(r) => r,
                         None => {
@@ -803,6 +826,32 @@ pub fn extract_reverse(
                     }
 
                     local_rvs.seek(SeekFrom::Start(data_off))?;
+                    // Entries run tail-first, so entry `idx` completes into
+                    // its own local-header offset; before it starts the
+                    // archive is still down to the previous entry's header
+                    // (or the full archive, for the first entry).
+                    let prev_cutoff = if idx == 0 {
+                        total_size
+                    } else {
+                        entries[idx - 1].global_lh_offset
+                    };
+                    // Live reports interpolate between those two cutoffs on
+                    // the same archive-offset scale the batch checkpoint
+                    // uses, so `done` grows only as this entry's bytes are
+                    // consumed. Reads go straight to the file, so reported
+                    // bytes are real; nothing is freed until the batch's
+                    // truncation runs.
+                    let mut on_chunk: Option<Box<dyn FnMut(u64)>> = None;
+                    if hdr.usize_ > 0 {
+                        let reporter = std::sync::Arc::clone(&reporter);
+                        let header_off = e.global_lh_offset;
+                        on_chunk = Some(Box::new(move |consumed: u64| {
+                            let frac = consumed.min(hdr.usize_) as f64 / hdr.usize_ as f64;
+                            let cut = prev_cutoff
+                                - (frac * (prev_cutoff as f64 - header_off as f64)) as u64;
+                            reporter.report(total_size.saturating_sub(cut), 0);
+                        }));
+                    }
                     if is_dir {
                         if seen_dirs.insert(dest.clone()) {
                             fs::create_dir_all(&dest)?;
@@ -810,12 +859,18 @@ pub fn extract_reverse(
                         let mut take =
                             BufReader::with_capacity(64 * 1024, (&mut *local_rvs).take(hdr.csize));
                         let mut sink = OutSink::Discard;
-                        let (crc, size) =
-                            decode_entry_stream(&mut take, &hdr, password, &mut sink, scratch)
-                                .with_context(|| e.name.clone())?;
+                        let (crc, size) = decode_entry_stream(
+                            &mut take,
+                            &hdr,
+                            password,
+                            &mut sink,
+                            scratch,
+                            &mut on_chunk,
+                        )
+                        .with_context(|| e.name.clone())?;
                         sink.finish()?;
                         verify_entry_integrity(&hdr, &e.name, crc, size)?;
-                        Ok((0, 1, 0))
+                        Ok((0, 1, 0, None))
                     } else {
                         if let Some(parent) = dest.parent()
                             && seen_dirs.insert(parent.to_path_buf())
@@ -829,6 +884,7 @@ pub fn extract_reverse(
                             }
                             let mut hasher = crc32fast::Hasher::new();
                             let mut rem = hdr.csize;
+                            let mut consumed = 0u64;
                             while rem > 0 {
                                 let want = scratch.len().min(rem as usize);
                                 let n = local_rvs.read(&mut scratch[..want])?;
@@ -839,14 +895,15 @@ pub fn extract_reverse(
                                 file.write_all(&scratch[..n])
                                     .with_context(|| format!("{}: write failed", e.name))?;
                                 rem -= n as u64;
+                                consumed += n as u64;
+                                if let Some(cb) = on_chunk.as_mut() {
+                                    cb(consumed);
+                                }
                             }
                             verify_entry_integrity(&hdr, &e.name, hasher.finalize(), hdr.csize)?;
-                            file.sync_all()
-                                .with_context(|| format!("{}: sync failed", e.name))?;
-                            if let Some(mode) = e.unix_mode {
-                                apply_unix_mode(&dest, mode);
-                            }
-                            Ok((1, 0, hdr.csize))
+                            // Sync is deferred until after the batch joins
+                            // (see above); the mode is applied there too.
+                            Ok((1, 0, hdr.csize, Some((dest, e.unix_mode, file))))
                         } else {
                             let mut sink = OutSink::Direct(BufWriter::with_capacity(
                                 (hdr.usize_ as usize).clamp(4096, 1024 * 1024),
@@ -856,35 +913,53 @@ pub fn extract_reverse(
                                 (hdr.csize as usize).clamp(4096, 1 << 20),
                                 (&mut *local_rvs).take(hdr.csize),
                             );
-                            let (crc, size) =
-                                decode_entry_stream(&mut take, &hdr, password, &mut sink, scratch)
-                                    .with_context(|| e.name.clone())?;
+                            let (crc, size) = decode_entry_stream(
+                                &mut take,
+                                &hdr,
+                                password,
+                                &mut sink,
+                                scratch,
+                                &mut on_chunk,
+                            )
+                            .with_context(|| e.name.clone())?;
                             verify_entry_integrity(&hdr, &e.name, crc, size)?;
-                            sink.finish()
+                            // Flush only; the sequential sync runs after the
+                            // batch joins (see above).
+                            let file = sink
+                                .flush_and_into_file()
                                 .with_context(|| format!("{}: write failed", e.name))?;
-                            if let Some(mode) = e.unix_mode {
-                                apply_unix_mode(&dest, mode);
-                            }
-                            Ok((1, 0, size))
+                            Ok((1, 0, size, Some((dest, e.unix_mode, file))))
                         }
                     }
                 },
             )
             .collect::<Result<Vec<_>>>()?;
 
-        for (f, d, b) in batch_stats {
+        for (f, d, b, pending) in batch_stats {
             sum.files += f;
             sum.dirs += d;
             sum.bytes += b;
+            if let Some((dest, mode, file)) = pending {
+                file.sync_all()
+                    .with_context(|| format!("{}: sync failed", dest.display()))?;
+                if let Some(mode) = mode {
+                    apply_unix_mode(&dest, mode);
+                }
+            }
         }
 
         sync_dir(out);
         journal::save_reverse_progress(journal_path, batch_end)?;
         rvs.truncate_to(entries[batch_end - 1].global_lh_offset)?;
         done = batch_end;
+        reporter.checkpoint(
+            total_size.saturating_sub(entries[batch_end - 1].global_lh_offset),
+            rvs.reclaimed_total,
+        );
     }
 
     rvs.delete_all()?;
+    reporter.finish(total_size, rvs.reclaimed_total);
     let mut dir_modes: Vec<(PathBuf, u32)> = entries
         .iter()
         .filter(|e| is_dir_name(&e.name))
@@ -902,20 +977,25 @@ pub fn extract_reverse(
 }
 
 /// Decode entry payload (AES, ZipCrypto, or plain) from an arbitrary `BufRead` bounded to `csize`.
+/// Reverse-path decode with optional live progress: `on_chunk` is called
+/// with the cumulative number of compressed bytes consumed from the
+/// entry's data stream so far. Only the reverse extractor uses this; the
+/// forward path reports through `VolumeReader`.
 fn decode_entry_stream<R: BufRead>(
     r: &mut R,
     h: &Hdr,
     pw: Option<&[u8]>,
     sink: &mut OutSink<'_>,
     scratch: &mut [u8],
+    on_chunk: &mut Option<Box<dyn FnMut(u64)>>,
 ) -> Result<(u32, u64)> {
     if let Some(aes_info) = h.aes {
         let mut take = r.take(h.csize);
         let mut br = BufReader::with_capacity(64 * 1024, &mut take);
-        decode_aes(&mut br, h, aes_info, pw.unwrap(), sink, scratch)
+        decode_aes(&mut br, h, aes_info, pw.unwrap(), sink, scratch, on_chunk)
     } else {
         let mut take = r.take(h.csize);
-        let res = decode_legacy(&mut take, h, pw, sink, scratch)?;
+        let res = decode_legacy(&mut take, h, pw, sink, scratch, on_chunk)?;
         if take.limit() > 0 {
             io::copy(&mut take, &mut io::sink())?;
         }
@@ -1004,15 +1084,23 @@ fn read_data_forward(
         }
         if let Some(aes_info) = h.aes {
             let mut take = (&mut *rdr).take(h.csize);
-            decode_aes(&mut take, h, aes_info, pw.unwrap(), sink, scratch)
-                .with_context(|| name.to_string())?
+            decode_aes(
+                &mut take,
+                h,
+                aes_info,
+                pw.unwrap(),
+                sink,
+                scratch,
+                &mut None,
+            )
+            .with_context(|| name.to_string())?
         } else if h.method == 8 && h.has_desc() {
             let r: &mut dyn BufRead = &mut *rdr;
-            decode_legacy(r, h, pw, sink, scratch).with_context(|| name.to_string())?
+            decode_legacy(r, h, pw, sink, scratch, &mut None).with_context(|| name.to_string())?
         } else {
             let mut take = (&mut *rdr).take(h.csize);
-            let res =
-                decode_legacy(&mut take, h, pw, sink, scratch).with_context(|| name.to_string())?;
+            let res = decode_legacy(&mut take, h, pw, sink, scratch, &mut None)
+                .with_context(|| name.to_string())?;
             if take.limit() > 0 {
                 io::copy(&mut take, &mut io::sink())?;
             }
@@ -1132,6 +1220,7 @@ fn decode_legacy(
     pw: Option<&[u8]>,
     sink: &mut OutSink<'_>,
     scratch: &mut [u8],
+    on_chunk: &mut Option<Box<dyn FnMut(u64)>>,
 ) -> Result<(u32, u64)> {
     if h.encrypted() {
         let mut dec = Decrypt::new(raw, pw.unwrap());
@@ -1145,9 +1234,9 @@ fn decode_legacy(
         if head[11] != want {
             bail!("wrong password");
         }
-        pump(&mut dec, h.method, h, sink, scratch)
+        pump(&mut dec, h.method, h, sink, scratch, on_chunk)
     } else {
-        pump(raw, h.method, h, sink, scratch)
+        pump(raw, h.method, h, sink, scratch, on_chunk)
     }
 }
 
@@ -1157,6 +1246,7 @@ fn pump<R: BufRead>(
     h: &Hdr,
     sink: &mut OutSink<'_>,
     scratch: &mut [u8],
+    on_chunk: &mut Option<Box<dyn FnMut(u64)>>,
 ) -> Result<(u32, u64)> {
     let mut hasher = crc32fast::Hasher::new();
     let mut size = 0u64;
@@ -1187,6 +1277,7 @@ fn pump<R: BufRead>(
         93 => Box::new(zstd::stream::read::Decoder::with_buffer(r)?),
         other => bail!("unsupported compression method {other}"),
     };
+    let mut consumed = 0u64;
     loop {
         let n = src.read(scratch)?;
         if n == 0 {
@@ -1196,6 +1287,16 @@ fn pump<R: BufRead>(
         hasher.update(chunk);
         sink.write_all(chunk)?;
         size += n as u64;
+        // Report decoded bytes, not raw reads: the decompressor's look-
+        // ahead buffer is a small bounded amount, and the sink is the
+        // reverse path's direct writer, so this stays honest. (The
+        // caller maps these decoded bytes onto `usize_` — the entry's
+        // declared uncompressed size — since that is the scale these
+        // bytes are counted in.)
+        consumed += n as u64;
+        if let Some(cb) = on_chunk.as_mut() {
+            cb(consumed);
+        }
     }
     Ok((hasher.finalize(), size))
 }
@@ -1311,6 +1412,7 @@ fn decode_aes<R: BufRead>(
     pw: &[u8],
     sink: &mut OutSink<'_>,
     scratch: &mut [u8],
+    on_chunk: &mut Option<Box<dyn FnMut(u64)>>,
 ) -> Result<(u32, u64)> {
     let key_len = match aes.strength {
         1 => 16usize,
@@ -1344,7 +1446,7 @@ fn decode_aes<R: BufRead>(
     let mut raw_take = (&mut *rdr).take(cipher_len);
     let aes_rdr = WinZipAesReader::new(&mut raw_take, enc_key, hmac_key);
     let mut buf_aes = BufReader::with_capacity(256 * 1024, aes_rdr);
-    let res = pump(&mut buf_aes, aes.real_method, h, sink, scratch)?;
+    let res = pump(&mut buf_aes, aes.real_method, h, sink, scratch, on_chunk)?;
     io::copy(&mut buf_aes, &mut io::sink())?;
     let computed_tag = buf_aes.into_inner().finish_hmac();
 
@@ -1926,7 +2028,7 @@ mod tests {
                 ReverseVolSet::open(vol_paths.iter().map(PathBuf::from).collect(), &vol_sizes)
                     .unwrap();
             let sum = extract_reverse(
-                &mut rvs2, entries, completed, &jp, &vol_paths, &vol_sizes, &out, None, false,
+                &mut rvs2, entries, completed, &jp, &vol_paths, &vol_sizes, &out, None, false, None,
             )
             .unwrap();
             assert_eq!(sum.files, 2);
@@ -2009,7 +2111,19 @@ mod tests {
         let jp = base.join("exec.journal");
         let vp = vec![zp.to_string_lossy().into_owned()];
         let mut rvs_rw = ReverseVolSet::open(vec![zp], &[sz]).unwrap();
-        extract_reverse(&mut rvs_rw, entries, 0, &jp, &vp, &[sz], &out, None, false).unwrap();
+        extract_reverse(
+            &mut rvs_rw,
+            entries,
+            0,
+            &jp,
+            &vp,
+            &[sz],
+            &out,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(fs::read(out.join("run.sh")).unwrap(), payload);
         #[cfg(unix)]
         {
@@ -2127,8 +2241,19 @@ mod tests {
         fs::create_dir_all(&out).unwrap();
         let jp = base.join("dup.journal");
         let vp = vec![zp.to_string_lossy().into_owned()];
-        let sum =
-            extract_reverse(&mut rvs, entries, 0, &jp, &vp, &[sz], &out, None, false).unwrap();
+        let sum = extract_reverse(
+            &mut rvs,
+            entries,
+            0,
+            &jp,
+            &vp,
+            &[sz],
+            &out,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(sum.files, 1);
         assert_eq!(fs::read(out.join("d/cfg")).unwrap(), new);
 

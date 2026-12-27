@@ -297,6 +297,22 @@ impl OutSink<'_> {
             OutSink::Pipelined(p) => p.finish_file(),
         }
     }
+
+    /// Flush the buffered writer and hand back the underlying file without
+    /// syncing it, so the caller can sync entries sequentially after a
+    /// parallel batch joins instead of syncing concurrently (see
+    /// sevenz.rs). Only meaningful for `Direct` sinks; other variants
+    /// return an error.
+    pub(crate) fn flush_and_into_file(self) -> io::Result<File> {
+        match self {
+            OutSink::Direct(mut w) => {
+                w.flush()?;
+                Ok(w.into_inner().map_err(|err| err.into_error())?)
+            }
+            OutSink::Discard => Err(io::Error::other("flush_and_into_file on Discard sink")),
+            OutSink::Pipelined(_) => Err(io::Error::other("flush_and_into_file on Pipelined sink")),
+        }
+    }
 }
 
 pub(crate) fn create_output_file(dest: &Path) -> Result<File> {

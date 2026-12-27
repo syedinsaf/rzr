@@ -3,16 +3,19 @@
 //!  * Reverse O(1) tail truncation + atomic crash-recovery journal for uncompressed `.tar`
 //!    (used on FAT32/exFAT or `--reverse`).
 
+use crate::ProgressEvent;
 use crate::formats::names::TarCompression;
 use crate::io::journal::{self, Journal, TarEntryMeta};
+use crate::io::progress::LiveReporter;
 use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::writer::{
     OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file, safe_join,
     sync_dir,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use crossbeam_channel::Sender;
 use rayon::prelude::*;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tar::{Archive, EntryType};
@@ -456,6 +459,7 @@ pub fn extract_reverse(
     vol_sizes: &[u64],
     out: &Path,
     verbose: bool,
+    progress_tx: Option<Sender<ProgressEvent>>,
 ) -> Result<Summary> {
     if completed == 0 {
         let mut seen = std::collections::HashSet::new();
@@ -496,12 +500,28 @@ pub fn extract_reverse(
     let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
     let total_entries = entries.len();
     let mut done = completed;
+    let total_size: u64 = vol_sizes.iter().sum();
+    let initial_done = if completed == 0 {
+        0
+    } else {
+        total_size.saturating_sub(entries[completed - 1].header_global_off)
+    };
+    // LiveReporter so the bar moves inside a batch too (see sevenz.rs).
+    let reporter = std::sync::Arc::new(LiveReporter::new(progress_tx, total_size, initial_done));
 
+    // Cap batches at a few entries (see zip.rs): `workers` entries per batch
+    // would run a small archive as one batch with no live progress events.
+    let batch_cap = workers.min(4);
     while done < total_entries {
-        let batch_end = (done + workers).min(total_entries);
-        let batch_stats: Vec<(u64, u64, u64)> = (done..batch_end)
+        let batch_end = (done + batch_cap).min(total_entries);
+        let reporter = std::sync::Arc::clone(&reporter);
+        // Copy the entry out of the parallel closure so the sync can run
+        // after the batch joins: concurrent sync_all calls serialize on
+        // the filesystem commit path (see sevenz.rs).
+        type BatchResult = (u64, u64, u64, Option<(PathBuf, u32, File)>);
+        let batch_stats: Vec<BatchResult> = (done..batch_end)
             .into_par_iter()
-            .map(|idx| -> Result<(u64, u64, u64)> {
+            .map(|idx| -> Result<BatchResult> {
                 let e = &entries[idx];
                 let dest = safe_join(out, &e.name)?;
                 if verbose {
@@ -509,7 +529,7 @@ pub fn extract_reverse(
                 }
                 if e.is_dir {
                     fs::create_dir_all(&dest)?;
-                    return Ok((0, 1, 0));
+                    return Ok((0, 1, 0, None));
                 }
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
@@ -522,6 +542,33 @@ pub fn extract_reverse(
                 }
                 let mut scratch = vec![0u8; SCRATCH_SIZE];
                 let mut rem = e.size;
+                let mut written = 0u64;
+                let mut since_report = 0u64;
+                // Map this entry's bytes onto the batch's cutoff range
+                // (the entry's own header offset is the batch's true
+                // `done` when the entry finishes). Writes go straight
+                // to the file, so reported bytes are real. Nothing is
+                // freed until the batch truncates.
+                let report_entry = |written: u64| {
+                    if e.size == 0 {
+                        return;
+                    }
+                    // Entries run tail-first, so entry `idx` completes
+                    // into its own header offset; before it starts the
+                    // archive is still down to the previous entry's
+                    // header (or the full archive, for the first
+                    // entry). Interpolate between the two, so `done`
+                    // grows only as this entry's bytes are consumed.
+                    let prev_cutoff = if idx == 0 {
+                        total_size
+                    } else {
+                        entries[idx - 1].header_global_off
+                    };
+                    let frac = written.min(e.size) as f64 / e.size as f64;
+                    let cut = prev_cutoff
+                        - (frac * (prev_cutoff as f64 - e.header_global_off as f64)) as u64;
+                    reporter.report(total_size.saturating_sub(cut), 0);
+                };
                 while rem > 0 {
                     let want = scratch.len().min(rem as usize);
                     let n = local_rvs.read(&mut scratch[..want])?;
@@ -530,28 +577,46 @@ pub fn extract_reverse(
                     }
                     file.write_all(&scratch[..n])
                         .with_context(|| format!("{}: write failed", e.name))?;
+                    written += n as u64;
                     rem -= n as u64;
+                    since_report += n as u64;
+                    if since_report >= 1 << 20 {
+                        since_report = 0;
+                        report_entry(written);
+                    }
                 }
-                file.sync_all()
-                    .with_context(|| format!("{}: sync failed", e.name))?;
-                apply_unix_mode(&dest, e.mode);
-                Ok((1, 0, e.size))
+                // Report the entry's final <1 MiB before syncing: the next
+                // event would otherwise be the batch checkpoint after all
+                // entries' sync_all calls, which is the "stuck" tail the
+                // GUI shows.
+                report_entry(written);
+                Ok((1, 0, e.size, Some((dest, e.mode, file))))
             })
             .collect::<Result<Vec<_>>>()?;
 
-        for (f, d, b) in batch_stats {
+        for (f, d, b, pending) in batch_stats {
             sum.files += f;
             sum.dirs += d;
             sum.bytes += b;
+            if let Some((dest, mode, file)) = pending {
+                file.sync_all()
+                    .with_context(|| format!("{}: sync failed", dest.display()))?;
+                apply_unix_mode(&dest, mode);
+            }
         }
 
         sync_dir(out);
         journal::save_reverse_progress(journal_path, batch_end)?;
         rvs.truncate_to(entries[batch_end - 1].header_global_off)?;
         done = batch_end;
+        reporter.checkpoint(
+            total_size.saturating_sub(entries[batch_end - 1].header_global_off),
+            rvs.reclaimed_total,
+        );
     }
 
     rvs.delete_all()?;
+    reporter.finish(total_size, rvs.reclaimed_total);
     let dir_modes: Vec<(PathBuf, u32)> = entries
         .iter()
         .filter(|e| e.is_dir)
@@ -670,7 +735,7 @@ mod tests {
             )
             .unwrap();
             let sum = extract_reverse(
-                &mut rvs2, entries, completed, &jp, &vol_paths, &vol_sizes, &out, false,
+                &mut rvs2, entries, completed, &jp, &vol_paths, &vol_sizes, &out, false, None,
             )
             .unwrap();
             assert_eq!(sum.files, 2);
@@ -793,7 +858,7 @@ mod tests {
 
         let mut rvs = ReverseVolSet::open(vec![tp], &vs).unwrap();
         let entries = scan_plain_tar(&mut rvs).unwrap();
-        let sum = extract_reverse(&mut rvs, entries, 0, &jp, &vp, &vs, &out, false).unwrap();
+        let sum = extract_reverse(&mut rvs, entries, 0, &jp, &vp, &vs, &out, false, None).unwrap();
         assert_eq!(sum.files, 1);
         assert_eq!(fs::read(out.join("ro/file.txt")).unwrap(), b"new-data-v2");
         #[cfg(unix)]
