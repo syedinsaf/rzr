@@ -258,4 +258,8 @@ jobs:
         with:
           key: msrv
       - name: Check MSRV build
-        run: cargo check --locked --all-targets
+        # Pin the toolchain explicitly: rust-toolchain.toml sets channel =
+        # "stable", which makes rustup's proxy override the action's
+        # `default 1.101.0` and fall back to the runner's pre-installed
+        # stable (still 1.100.1, which rejects `trim-paths`).
+        run: cargo +1.101.0 check --locked --all-targets
