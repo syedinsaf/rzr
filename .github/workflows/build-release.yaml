@@ -324,7 +324,9 @@ jobs:
             libssl-dev
 
       - name: Build GUI
-        run: cargo build --release --locked -p rzr-gui --target ${{ matrix.target }}
+        # gui-release profile: panic = "unwind" so extraction panics in the
+        # in-process task are catchable instead of aborting the whole app.
+        run: cargo build --profile gui-release --locked -p rzr-gui --target ${{ matrix.target }}
 
       - name: Package GUI
         shell: bash
@@ -337,10 +339,10 @@ jobs:
 
           mkdir -p "dist/$GUI_NAME"
           if [ "${{ matrix.pkg }}" = "zip" ]; then
-            cp "target/${{ matrix.target }}/release/rzr-gui.exe" "dist/$GUI_NAME/rzr-gui.exe"
+            cp "target/${{ matrix.target }}/gui-release/rzr-gui.exe" "dist/$GUI_NAME/rzr-gui.exe"
           else
-            strip "target/${{ matrix.target }}/release/rzr-gui" || true
-            cp "target/${{ matrix.target }}/release/rzr-gui" "dist/$GUI_NAME/rzr-gui"
+            strip "target/${{ matrix.target }}/gui-release/rzr-gui" || true
+            cp "target/${{ matrix.target }}/gui-release/rzr-gui" "dist/$GUI_NAME/rzr-gui"
           fi
           cp README.md LICENSE "dist/$GUI_NAME/"
 

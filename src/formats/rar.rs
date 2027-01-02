@@ -406,30 +406,37 @@ fn run_streamed(opts: &RarOpts<'_>) -> Result<()> {
             VolumeReader::new(vols_owned, chunk, allow_punch, total_size, true)
         };
         rdr.set_progress_tx(progress_tx);
-        let mut buf = vec![0u8; 1 << 20];
         let mut first_pw_check = has_pw;
         loop {
             if stop_feed_thr.load(Ordering::Acquire) || saw_err_feed.load(Ordering::Acquire) {
                 break;
             }
-            // On the first read of a password-protected archive, feed <= 64 KiB first (never
-            // triggers chunk reclaim) and give unrar a brief moment to validate PBKDF2 on the
-            // first header before advancing into chunk 2.
-            let max_read = if first_pw_check {
-                buf.len().min(64 << 10)
-            } else {
-                buf.len()
-            };
-            let n = rdr.read(&mut buf[..max_read])?;
-            if n == 0 {
-                break;
-            }
-            if let Err(e) = stdin.write_all(&buf[..n]) {
-                if e.kind() == io::ErrorKind::BrokenPipe {
+            // Drive the feeder off `fill_buf()`/`consume()` so the reader's
+            // chunk buffer is written straight into unrar's stdin instead of
+            // being copied into a second 1 MiB buffer first.
+            let n = {
+                let avail = rdr.fill_buf()?;
+                if avail.is_empty() {
                     break;
                 }
-                return Err(e);
-            }
+                // On the first read of a password-protected archive, feed
+                // <= 64 KiB first (never triggers chunk reclaim) and give
+                // unrar a brief moment to validate PBKDF2 on the first
+                // header before advancing into chunk 2.
+                let n = if first_pw_check {
+                    avail.len().min(64 << 10)
+                } else {
+                    avail.len()
+                };
+                if let Err(e) = stdin.write_all(&avail[..n]) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(rdr);
+                    }
+                    return Err(e);
+                }
+                n
+            };
+            rdr.consume(n);
             if first_pw_check {
                 first_pw_check = false;
                 let _ = stdin.flush();
@@ -521,6 +528,11 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
 
     let mut lines = BufReader::new(stdout);
     let mut current: Option<PathBuf> = None;
+    // Volumes finished during the loop are recorded here and only deleted
+    // after unrar exits successfully with `All OK`: deleting one on the
+    // next volume's announcement would destroy the archive if the run then
+    // fails on the next volume (e.g. a wrong password reported late).
+    let mut finished: Vec<(PathBuf, u64)> = Vec::new();
     let mut all_ok = false;
     let mut read_bytes = 0u64;
     let mut freed_bytes = 0u64;
@@ -544,8 +556,15 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
             let announced = line[i + "Extracting from".len()..].trim();
             match match_volume_name(opts.vols, announced) {
                 Some(v) if current.as_ref() != Some(v) => {
-                    // Grace period so previous volume handle closes and any stderr line flushes.
-                    thread::sleep(Duration::from_millis(500));
+                    // Poll for a stderr error during the grace period (so the
+                    // previous volume's handle closes and any stderr line
+                    // flushes) instead of sleeping the whole 500 ms blindly;
+                    // exit early as soon as an error is reported.
+                    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                    while std::time::Instant::now() < deadline && !saw_error.load(Ordering::Acquire)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                     if saw_error.load(Ordering::Acquire) {
                         if wrong_pw.load(Ordering::Acquire) {
                             let _ = guard.kill();
@@ -561,18 +580,13 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
                         let sz = std::fs::metadata(&prev).map_or(0, |m| m.len());
                         read_bytes += sz;
                         if !opts.keep {
-                            let msg = format!(
-                                "[{}/{}] finished {}, deleting it",
+                            eprintln!(
+                                "  [{}/{}] finished {}, pending deletion",
                                 vol_idx,
                                 opts.vols.len(),
                                 prev.display()
                             );
-                            eprintln!("  {msg}");
-                            if let Some(tx) = opts.progress_tx {
-                                let _ = tx.try_send(ProgressEvent::Log(msg));
-                            }
-                            fs_remove(&prev)?;
-                            freed_bytes += sz;
+                            finished.push((prev, sz));
                         }
                         reporter.report(read_bytes, freed_bytes);
                     }
@@ -595,24 +609,33 @@ fn run_multivol(opts: &RarOpts<'_>) -> Result<()> {
     let _ = err_handle.join();
 
     if wrong_pw.load(Ordering::Acquire) {
-        bail!("incorrect password; remaining volumes were NOT deleted");
+        bail!("incorrect password; no volumes were deleted");
     }
     if !status.success() || saw_error.load(Ordering::Acquire) {
-        bail!("unrar failed ({status}); the volume currently being read was NOT deleted");
+        bail!("unrar failed ({status}); no volumes were deleted");
     }
     if !all_ok {
-        bail!(
-            "unrar exited successfully but never reported 'All OK'; leaving the last volume in place"
-        );
+        bail!("unrar exited successfully but never reported 'All OK'; no volumes were deleted");
     }
-    if !opts.keep
-        && let Some(last) = current
-    {
-        // Capture the size before removal; reading it afterwards would
-        // report 0 for the final volume.
-        let last_sz = std::fs::metadata(&last).map_or(0, |m| m.len());
-        fs_remove(&last)?;
-        freed_bytes += last_sz;
+    // Success only: delete every finished volume recorded during the loop
+    // plus the last one unrar was reading.
+    if !opts.keep {
+        for (prev, sz) in &finished {
+            let msg = format!("deleting finished volume {}", prev.display());
+            eprintln!("  {msg}");
+            if let Some(tx) = opts.progress_tx {
+                let _ = tx.try_send(ProgressEvent::Log(msg));
+            }
+            fs_remove(prev)?;
+            freed_bytes += sz;
+        }
+        if let Some(last) = current {
+            // Capture the size before removal; reading it afterwards would
+            // report 0 for the final volume.
+            let last_sz = std::fs::metadata(&last).map_or(0, |m| m.len());
+            fs_remove(&last)?;
+            freed_bytes += last_sz;
+        }
     }
     reporter.finish(opts.total_size, freed_bytes);
     if !opts.keep {

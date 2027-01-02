@@ -113,7 +113,7 @@ fn meta_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_atomic(path: &Path, payload: &[u8]) -> Result<()> {
+fn write_atomic(path: &Path, payload: &[u8], dir_sync: bool) -> Result<()> {
     let crc = crc32fast::hash(payload);
     let tmp = tmp_path(path);
     {
@@ -130,8 +130,13 @@ fn write_atomic(path: &Path, payload: &[u8]) -> Result<()> {
     // Without this, a power loss can leave the old journal (or no journal at
     // all) on disk even though the rename "succeeded". Best-effort: a dir
     // that cannot be opened for sync is not a fatal error, matching the
-    // existing sync_dir behavior for reclaimed archive bytes.
-    sync_dir(path.parent().unwrap_or(path));
+    // existing sync_dir behavior for reclaimed archive bytes. Progress
+    // checkpoints pass `dir_sync = false`: a lost rename there just leaves
+    // the previous valid checkpoint, and the work it described is redoable
+    // from the durable metadata written by `save_reverse_init`.
+    if dir_sync {
+        sync_dir(path.parent().unwrap_or(path));
+    }
     Ok(())
 }
 
@@ -152,7 +157,7 @@ fn sync_dir(dir: &Path) {
 pub fn save(path: &Path, j: &Journal) -> Result<()> {
     let mut payload = Vec::with_capacity(4096);
     encode_journal(&mut payload, j);
-    write_atomic(path, &payload)
+    write_atomic(path, &payload, true)
 }
 
 /// Write static reverse-extraction metadata once to `<journal>.meta` and save an O(1)
@@ -160,7 +165,7 @@ pub fn save(path: &Path, j: &Journal) -> Result<()> {
 pub fn save_reverse_init(path: &Path, j: &Journal) -> Result<()> {
     let mut payload = Vec::with_capacity(4096);
     encode_journal(&mut payload, j);
-    write_atomic(&meta_path(path), &payload)?;
+    write_atomic(&meta_path(path), &payload, true)?;
     save_reverse_progress(path, 0)
 }
 
@@ -169,7 +174,10 @@ pub fn save_reverse_progress(path: &Path, completed: usize) -> Result<()> {
     let mut payload = [0u8; 9];
     payload[0] = 6;
     payload[1..9].copy_from_slice(&(completed as u64).to_le_bytes());
-    write_atomic(path, &payload)
+    // File sync is kept (content durability before the rename); the dir sync
+    // is dropped because a lost rename only costs a redo of already-
+    // extracted blocks, while a lost meta write would be unrecoverable.
+    write_atomic(path, &payload, false)
 }
 
 fn read_verified_payload(path: &Path) -> Result<Vec<u8>> {
@@ -392,8 +400,21 @@ fn get_str(cur: &mut &[u8]) -> Result<String> {
     let b = take(cur, len)?;
     Ok(std::str::from_utf8(b)?.to_owned())
 }
-fn get_vols(cur: &mut &[u8]) -> Result<(Vec<String>, Vec<u64>)> {
+/// Read a count that is bounded by the remaining payload: every item needs at
+/// least `min_item` bytes, so a crafted count can never reserve a huge
+/// allocation before the loop actually fails on a truncated payload.
+fn get_count_bounded(cur: &mut &[u8], min_item: usize) -> Result<usize> {
     let n = get_u32(cur)? as usize;
+    let max = cur.len() / min_item.max(1);
+    if n > max {
+        bail!("journal count {n} exceeds payload bound {max}");
+    }
+    Ok(n)
+}
+
+fn get_vols(cur: &mut &[u8]) -> Result<(Vec<String>, Vec<u64>)> {
+    // Each volume entry needs a 4-byte length plus an 8-byte size.
+    let n = get_count_bounded(cur, 12)?;
     let mut paths = Vec::with_capacity(n);
     let mut sizes = Vec::with_capacity(n);
     for _ in 0..n {
@@ -429,12 +450,19 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
     match get_u8(cur)? {
         1 => {
             let (vol_paths, vol_sizes) = get_vols(cur)?;
-            let n = get_u32(cur)? as usize;
+            // Each ZipEntryMeta needs at least 60 bytes on the wire.
+            let n = get_count_bounded(cur, 60)?;
             let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
                 entries.push(get_zip_meta(cur)?);
             }
             let completed = get_u64(cur)? as usize;
+            if completed > entries.len() {
+                bail!(
+                    "journal completed {completed} exceeds entry count {}",
+                    entries.len()
+                );
+            }
             Ok(Journal::ReverseZip {
                 vol_paths,
                 vol_sizes,
@@ -475,7 +503,8 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
         }
         3 => {
             let (vol_paths, vol_sizes) = get_vols(cur)?;
-            let n = get_u32(cur)? as usize;
+            // Each TarEntryMeta needs at least 33 bytes on the wire.
+            let n = get_count_bounded(cur, 33)?;
             let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
                 entries.push(TarEntryMeta {
@@ -488,6 +517,12 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
                 });
             }
             let completed = get_u64(cur)? as usize;
+            if completed > entries.len() {
+                bail!(
+                    "journal completed {completed} exceeds entry count {}",
+                    entries.len()
+                );
+            }
             Ok(Journal::ReverseTar {
                 vol_paths,
                 vol_sizes,
@@ -501,12 +536,18 @@ fn decode_journal(cur: &mut &[u8]) -> Result<Journal> {
             let next_header_off = get_u64(cur)?;
             let nh_len = get_u32(cur)? as usize;
             let next_header = take(cur, nh_len)?.to_vec();
-            let nb = get_u32(cur)? as usize;
+            let nb = get_count_bounded(cur, 8)?;
             let mut block_starts = Vec::with_capacity(nb);
             for _ in 0..nb {
                 block_starts.push(get_u64(cur)?);
             }
             let completed_blocks = get_u64(cur)? as usize;
+            if completed_blocks > block_starts.len() {
+                bail!(
+                    "journal completed_blocks {completed_blocks} exceeds block count {}",
+                    block_starts.len()
+                );
+            }
             // Journals written before the header-pack cache existed end here; default to
             // empty so they still load (resuming those will fail, exactly as before).
             let (header_pack_off, header_pack) = if cur.is_empty() {
@@ -649,7 +690,7 @@ mod tests {
         encode_journal(&mut payload, &j);
         let tail = 8 + 4 + 3; // header_pack_off + length prefix + 3 bytes
         let old_payload = payload[..payload.len() - tail].to_vec();
-        write_atomic(&p, &old_payload).unwrap();
+        write_atomic(&p, &old_payload, true).unwrap();
 
         match load(&p).unwrap().unwrap() {
             Journal::ReverseSevenZ {

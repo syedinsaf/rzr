@@ -11,7 +11,7 @@ anyhow = "1.0"
 crossbeam-channel = "0.5"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
-mimalloc = "0.1"
+mimalloc = "3.7.3"
 rzr = { path = "../.." }
 
 [dev-dependencies]

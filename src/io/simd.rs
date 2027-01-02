@@ -2,7 +2,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// Copies at least this large use non-temporal (streaming) stores on x86_64 AVX2/AVX-512.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -262,7 +262,7 @@ pub(crate) fn available_ram_bytes() -> u64 {
     512 << 20
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamBudget {
     pub readahead_slots: usize,
     pub write_buf_size: usize,
@@ -291,16 +291,19 @@ impl StreamBudget {
         };
 
         // Allocate up to half the budget to write-behind ring, half to async read-ahead.
+        // The caps below must track the *budget*, not stay fixed: a 256-buffer
+        // pool at 4 MiB and 8 read-ahead slots let a 4 GiB --ram-budget actually
+        // use ~1 GiB of write buffers instead of silently capping at 256 MiB.
         let write_budget = (total_budget / 2).max(8 << 20);
         let write_buf_size = if write_budget >= (64 << 20) {
             4 << 20
         } else {
             2 << 20
         };
-        let write_pool_count = (write_budget as usize / write_buf_size).clamp(4, 64);
+        let write_pool_count = (write_budget as usize / write_buf_size).clamp(4, 256);
 
         let read_budget = total_budget / 2;
-        let max_slots = (read_budget as usize / chunk_size.max(1)).clamp(1, 4);
+        let max_slots = (read_budget as usize / chunk_size.max(1)).clamp(1, 8);
         let readahead_slots = if total_budget <= (16 << 20) {
             1
         } else {
@@ -319,16 +322,30 @@ impl StreamBudget {
     }
 }
 
-static STREAM_BUDGET: OnceLock<StreamBudget> = OnceLock::new();
+static STREAM_BUDGET: OnceLock<Mutex<StreamBudget>> = OnceLock::new();
+
+/// The budget every caller sees before `init_stream_budget` runs (default
+/// 64 MiB chunk, auto RAM). `stream_budget()` installs this lazily so a
+/// plain `OnceLock` placeholder is never needed.
+fn default_budget() -> StreamBudget {
+    StreamBudget::auto(64 << 20, None)
+}
+
+fn budget_mutex() -> &'static Mutex<StreamBudget> {
+    STREAM_BUDGET.get_or_init(|| Mutex::new(default_budget()))
+}
 
 pub(crate) fn init_stream_budget(chunk_size: usize, override_budget: Option<u64>) -> StreamBudget {
+    // Compute fresh on every call: a process that extracts twice (GUI
+    // re-runs, library consumers) must see the second run's chunk/budget,
+    // not a frozen first-run value.
     let budget = StreamBudget::auto(chunk_size, override_budget);
-    let _ = STREAM_BUDGET.set(budget);
+    *budget_mutex().lock().unwrap_or_else(|e| e.into_inner()) = budget;
     budget
 }
 
 pub(crate) fn stream_budget() -> StreamBudget {
-    *STREAM_BUDGET.get_or_init(|| StreamBudget::auto(64 << 20, None))
+    *budget_mutex().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -371,5 +388,15 @@ mod tests {
         assert_eq!(high.readahead_slots, 4);
         assert_eq!(high.write_buf_size, 4 << 20);
         assert_eq!(high.write_pool_count, 64);
+    }
+
+    #[test]
+    fn budget_init_is_refreshable() {
+        // A second init must replace the first run's budget, not keep it frozen.
+        let first = init_stream_budget(64 << 20, Some(16 << 20));
+        assert_eq!(first.readahead_slots, 1);
+        let second = init_stream_budget(64 << 20, Some(512 << 20));
+        assert_eq!(second.readahead_slots, 4);
+        assert_eq!(stream_budget(), second);
     }
 }

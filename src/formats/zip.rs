@@ -12,7 +12,8 @@ use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::simd::xor_in_place;
 use crate::io::writer::{
     OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file,
-    open_resume_output_file, safe_join, sync_dir,
+    ensure_no_symlink_ancestors, finish_lazy_pipe, lazy_pipe, open_resume_output_file, safe_join,
+    sync_dir,
 };
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
@@ -174,7 +175,7 @@ pub fn extract_forward(
 ) -> Result<Summary> {
     let mut sum = Summary::default();
     let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let mut pipe: Option<PipeWriter> = None;
     let mut entry_idx = 0usize;
     let mut first = resume.is_none();
 
@@ -196,14 +197,15 @@ pub fn extract_forward(
                     meta.name, res.entry_written
                 );
             }
+            ensure_no_symlink_ancestors(out, &dest, true)?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
             let file = open_resume_output_file(&dest, res.entry_written)?;
             let use_pipe = hdr.has_desc() || hdr.usize_ >= PIPE_THRESHOLD;
             let mut sink = if use_pipe {
-                pipe.begin_file_sized(file, hdr.usize_)?;
-                OutSink::Pipelined(&mut pipe)
+                lazy_pipe(&mut pipe).begin_file_sized(file, hdr.usize_)?;
+                OutSink::Pipelined(lazy_pipe(&mut pipe))
             } else {
                 OutSink::Direct(BufWriter::with_capacity(256 * 1024, file))
             };
@@ -260,7 +262,9 @@ pub fn extract_forward(
             && rdr.will_reclaim_on_refill()
             && let Some(jp) = journal_path
         {
-            pipe.flush_for_checkpoint()?;
+            if let Some(p) = pipe.as_mut() {
+                p.flush_for_checkpoint()?;
+            }
             rdr.sync_reclaimed()?;
             let j = Journal::ForwardZip {
                 vol_paths: vol_paths.to_vec(),
@@ -315,7 +319,7 @@ pub fn extract_forward(
             }
             SIG_SPAN | SIG_SPAN_TEMP if first => {}
             SIG_CD | SIG_EOCD | SIG_EOCD64 | SIG_DIGSIG => {
-                pipe.finish_all()?;
+                finish_lazy_pipe(&mut pipe)?;
                 if let Some(modes) = unix_modes {
                     for (name, &mode) in modes {
                         if let Ok(dest) = safe_join(out, name) {
@@ -417,7 +421,7 @@ fn entry_forward(
     out: &Path,
     pw: Option<&[u8]>,
     scratch: &mut [u8],
-    pipe: &mut PipeWriter,
+    pipe: &mut Option<PipeWriter>,
     sum: &mut Summary,
     verbose: bool,
     ck: &mut Option<CheckpointCtx<'_>>,
@@ -459,6 +463,7 @@ fn entry_forward(
         eprintln!("\n  {name}");
     }
     if is_dir {
+        ensure_no_symlink_ancestors(out, &dest, true)?;
         fs::create_dir_all(&dest)?;
         let mut sink = OutSink::Discard;
         let meta = meta_from_hdr(&name, &hdr, 0, entry_global_start);
@@ -476,14 +481,15 @@ fn entry_forward(
         sink.finish()?;
         sum.dirs += 1;
     } else {
+        ensure_no_symlink_ancestors(out, &dest, true)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         let use_pipe = hdr.has_desc() || hdr.usize_ >= PIPE_THRESHOLD;
         let file = create_output_file(&dest)?;
         let mut sink = if use_pipe {
-            pipe.begin_file_sized(file, hdr.usize_)?;
-            OutSink::Pipelined(pipe)
+            lazy_pipe(pipe).begin_file_sized(file, hdr.usize_)?;
+            OutSink::Pipelined(lazy_pipe(pipe))
         } else {
             OutSink::Direct(BufWriter::with_capacity(
                 (hdr.usize_ as usize).clamp(4096, 256 * 1024),
@@ -598,10 +604,18 @@ pub fn parse_central_directory(
         let base = *starts
             .get(cd_disk as usize)
             .ok_or_else(|| anyhow!("invalid central directory disk index {cd_disk}"))?;
-        base + cd_off
+        base.checked_add(cd_off)
+            .ok_or_else(|| anyhow!("central directory offset overflows"))?
     } else {
         cd_off
     };
+    // The CD must lie inside the volume set; a crafted cd_size must not
+    // reserve a huge allocation before the read fails.
+    if cd_global_off > total || cd_size > total - cd_global_off || cd_size > (1u64 << 31) {
+        bail!(
+            "central directory out of bounds (offset {cd_global_off}, size {cd_size}, total {total})"
+        );
+    }
 
     rvs.seek(SeekFrom::Start(cd_global_off))?;
     let mut cd = vec![0u8; cd_size as usize];
@@ -746,13 +760,22 @@ pub fn extract_reverse(
     let workers = rayon::current_num_threads().max(1);
     let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
     let total_entries = entries.len();
+    if completed > total_entries {
+        anyhow::bail!("journal completed {completed} exceeds entry count {total_entries}");
+    }
     let mut done = completed;
     const BATCH_BYTE_BUDGET: u64 = 64 << 20;
-    let total_size: u64 = vol_sizes.iter().sum();
+    let total_size: u64 = vol_sizes
+        .iter()
+        .try_fold(0u64, |a, &b| a.checked_add(b))
+        .ok_or_else(|| anyhow!("volume sizes overflow u64"))?;
     let initial_done = if completed == 0 {
         0
     } else {
-        total_size.saturating_sub(entries[completed - 1].global_lh_offset)
+        let prev = entries
+            .get(completed - 1)
+            .ok_or_else(|| anyhow!("journal completed {completed} is out of bounds"))?;
+        total_size.saturating_sub(prev.global_lh_offset)
     };
     // LiveReporter so the bar moves inside a batch too (see sevenz.rs).
     let reporter = std::sync::Arc::new(LiveReporter::new(progress_tx, total_size, initial_done));
@@ -766,7 +789,11 @@ pub fn extract_reverse(
     let batch_cap = workers.min(4);
     while done < total_entries {
         let mut batch_end = (done + batch_cap).min(total_entries);
-        let mut batch_bytes: u64 = entries[done..batch_end].iter().map(|e| e.csize).sum();
+        let mut batch_bytes: u64 = entries[done..batch_end]
+            .iter()
+            .map(|e| e.csize)
+            .try_fold(0u64, |a, b| a.checked_add(b))
+            .ok_or_else(|| anyhow!("batch byte budget overflow"))?;
         while batch_end < total_entries
             && batch_bytes < BATCH_BYTE_BUDGET
             && (batch_end - done) < batch_cap.saturating_mul(128)
@@ -853,6 +880,7 @@ pub fn extract_reverse(
                         }));
                     }
                     if is_dir {
+                        ensure_no_symlink_ancestors(out, &dest, true)?;
                         if seen_dirs.insert(dest.clone()) {
                             fs::create_dir_all(&dest)?;
                         }
@@ -872,6 +900,7 @@ pub fn extract_reverse(
                         verify_entry_integrity(&hdr, &e.name, crc, size)?;
                         Ok((0, 1, 0, None))
                     } else {
+                        ensure_no_symlink_ancestors(out, &dest, true)?;
                         if let Some(parent) = dest.parent()
                             && seen_dirs.insert(parent.to_path_buf())
                         {
@@ -1234,9 +1263,9 @@ fn decode_legacy(
         if head[11] != want {
             bail!("wrong password");
         }
-        pump(&mut dec, h.method, h, sink, scratch, on_chunk)
+        pump(&mut dec, h.method, h, sink, scratch, on_chunk, true)
     } else {
-        pump(raw, h.method, h, sink, scratch, on_chunk)
+        pump(raw, h.method, h, sink, scratch, on_chunk, true)
     }
 }
 
@@ -1247,8 +1276,15 @@ fn pump<R: BufRead>(
     sink: &mut OutSink<'_>,
     scratch: &mut [u8],
     on_chunk: &mut Option<Box<dyn FnMut(u64)>>,
+    check_crc: bool,
 ) -> Result<(u32, u64)> {
-    let mut hasher = crc32fast::Hasher::new();
+    // AE-2 entries store a zero CRC; integrity comes from the HMAC tag, so
+    // skip the hasher entirely (callers already skip the CRC comparison).
+    let mut hasher = if check_crc {
+        Some(crc32fast::Hasher::new())
+    } else {
+        None
+    };
     let mut size = 0u64;
     let mut src: Box<dyn Read + '_> = match method {
         0 => Box::new(r),
@@ -1284,7 +1320,9 @@ fn pump<R: BufRead>(
             break;
         }
         let chunk = &scratch[..n];
-        hasher.update(chunk);
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(chunk);
+        }
         sink.write_all(chunk)?;
         size += n as u64;
         // Report decoded bytes, not raw reads: the decompressor's look-
@@ -1298,7 +1336,7 @@ fn pump<R: BufRead>(
             cb(consumed);
         }
     }
-    Ok((hasher.finalize(), size))
+    Ok((hasher.map_or(0, |h| h.finalize()), size))
 }
 
 // ---------------------------------------------------------------- WinZip AES
@@ -1446,7 +1484,15 @@ fn decode_aes<R: BufRead>(
     let mut raw_take = (&mut *rdr).take(cipher_len);
     let aes_rdr = WinZipAesReader::new(&mut raw_take, enc_key, hmac_key);
     let mut buf_aes = BufReader::with_capacity(256 * 1024, aes_rdr);
-    let res = pump(&mut buf_aes, aes.real_method, h, sink, scratch, on_chunk)?;
+    let res = pump(
+        &mut buf_aes,
+        aes.real_method,
+        h,
+        sink,
+        scratch,
+        on_chunk,
+        aes.version != 2,
+    )?;
     io::copy(&mut buf_aes, &mut io::sink())?;
     let computed_tag = buf_aes.into_inner().finish_hmac();
 

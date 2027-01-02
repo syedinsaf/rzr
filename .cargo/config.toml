@@ -43,6 +43,9 @@ rustflags = [
 [alias]
 lite = "build --release --locked"
 full = "build --release --locked --workspace"
+# GUI: panic = "unwind" (profile.gui-release) so panics in the in-process
+# extraction task are catchable instead of killing the whole app.
+gui = "build --profile gui-release --locked -p rzr-gui"
 
 [registry]
 global-min-publish-age = "3 days"

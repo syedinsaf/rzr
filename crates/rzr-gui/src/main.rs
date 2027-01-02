@@ -567,6 +567,7 @@ impl RzrApp {
         let pw = (!self.password.is_empty()).then(|| self.password.clone());
         let keep = self.keep;
         let replace = self.replace;
+        let reverse = self.reverse;
         let no_punch = self.no_punch;
         let headroom = CHUNK_PRESETS[self.chunk_idx].1 as u64;
         cx.notify();
@@ -583,7 +584,7 @@ impl RzrApp {
                             ignore_space: false,
                             replace,
                             headroom,
-                            reverse: false,
+                            reverse,
                             no_punch,
                         },
                     )
@@ -724,6 +725,12 @@ impl RzrApp {
     }
 
     fn start_extraction(&mut self, cx: &mut Context<Self>) {
+        // Re-entrancy guard: a double-click (or a Proceed-anyway click while
+        // a run is already active) must not spawn a second extraction worker
+        // on the same archive, racing journals, hole-punching and deletion.
+        if self.stage == Stage::Extracting {
+            return;
+        }
         let Some(ref probe) = self.probe else {
             return;
         };
@@ -748,7 +755,7 @@ impl RzrApp {
             verbose: false,
             unrar: probe.resolved_unrar.clone(),
             no_punch: self.no_punch,
-            reverse: false,
+            reverse: self.reverse,
             keep: self.keep,
             allow_unrecoverable: self.allow_unrecoverable,
             replace: self.replace,
@@ -775,7 +782,25 @@ impl RzrApp {
         let (tx, mut rx): (_, Receiver<ProgressEvent>) = bounded(128);
         let (done_tx, mut done_rx) = bounded(1);
         cx.background_spawn(async move {
-            let res = rzr::extract_with_progress(&opts, Some(tx));
+            // The CLI's release profile uses `panic = "abort"`, but the GUI
+            // is built with `--profile gui-release` (`panic = "unwind"`), so a
+            // panic here is catchable and can be surfaced as an error instead
+            // of dying silently (the poll loop would otherwise report only
+            // "worker died").
+            let res: anyhow::Result<Summary> =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rzr::extract_with_progress(&opts, Some(tx))
+                })) {
+                    Ok(r) => r,
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        Err(anyhow::anyhow!("extraction panicked: {msg}"))
+                    }
+                };
             let _ = done_tx.send(res);
         })
         .detach();

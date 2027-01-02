@@ -220,6 +220,14 @@ pub fn discover(main: &Path) -> Result<VolumeSet> {
             "{fname}: not a recognised archive name (supported: .zip .z01 .zip.001 .rar .r00 .part1.rar .rar.001 .7z .7z.001 .tar .tar.gz .tgz .tar.bz2 .tar.xz .tar.zst)"
         )
     })?;
+    // An empty (or "."/"..") base would make the output directory the archive
+    // directory itself (`dir.join("") == dir`), so `--replace` would write
+    // extracted files into the archive folder.
+    if me.base.is_empty() || me.base == "." || me.base == ".." {
+        anyhow::bail!(
+            "{fname}: archive name has no base name; the output folder would be the archive directory itself"
+        );
+    }
     let dir = match main.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -266,9 +274,11 @@ pub fn discover(main: &Path) -> Result<VolumeSet> {
     }
 
     let vols: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
-    let mut total = 0;
+    let mut total = 0u64;
     for v in &vols {
-        total += fs::metadata(v)?.len();
+        total = total
+            .checked_add(fs::metadata(v)?.len())
+            .ok_or_else(|| anyhow::anyhow!("archive volume set total size overflows u64"))?;
     }
     Ok(VolumeSet {
         family: me.style.family(),

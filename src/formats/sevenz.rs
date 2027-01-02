@@ -10,15 +10,17 @@ use crate::io::journal::{self, Journal};
 use crate::io::progress::{LiveReporter, ProgressReporter};
 use crate::io::reader::{
     ReverseVolSet, hint_sequential_file, is_punch_unsupported, punch_hole_range,
+    remove_file_no_symlink,
 };
 use crate::io::writer::{
-    OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file, safe_join,
-    sync_dir,
+    OutSink, PIPE_THRESHOLD, SCRATCH_SIZE, Summary, create_output_file,
+    ensure_no_symlink_ancestors, finish_lazy_pipe, lazy_pipe, safe_join, sync_dir,
 };
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::Sender;
 use rayon::prelude::*;
-use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Password};
+pub use sevenz_rust2::Archive;
+use sevenz_rust2::{ArchiveReader, BlockDecoder, Password};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,10 @@ struct VolSlice {
     end: u64,
     file: Option<File>,
     sparse_marked: bool,
+    /// macOS `f_frsize` for this volume's filesystem, cached so
+    /// `punch_hole_range` does not pay an `fstatvfs` syscall per chunk.
+    /// Reset when the volume's file is dropped and reopened.
+    block_size_cache: Option<u64>,
     deleted: bool,
 }
 
@@ -51,6 +57,10 @@ struct SevenZSource {
     keep: bool,
     punch_active: bool,
     warned_no_punch: bool,
+    /// Cached file position for the currently open volume, so sequential
+    /// `read()` calls skip the redundant `seek()` syscall. `None` means the
+    /// cached position is unknown (after a seek or a volume reopen).
+    cached_file_pos: Option<(usize, u64)>,
 }
 
 impl SevenZSource {
@@ -67,6 +77,7 @@ impl SevenZSource {
                 end: off + len,
                 file: None,
                 sparse_marked: false,
+                block_size_cache: None,
                 deleted: false,
             });
             off += len;
@@ -83,6 +94,7 @@ impl SevenZSource {
             keep,
             punch_active: false,
             warned_no_punch: false,
+            cached_file_pos: None,
         })
     }
 
@@ -94,11 +106,18 @@ impl SevenZSource {
         if v.file.is_none() {
             let mut opts = OpenOptions::new();
             opts.read(true).write(writable);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Do not follow a symlink swapped in after discovery.
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-                opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let f = opts.open(&v.path)?;
             hint_sequential_file(&f);
@@ -121,7 +140,8 @@ impl SevenZSource {
             }
             if v.end <= target {
                 let _ = v.file.take();
-                fs::remove_file(&v.path)?;
+                self.cached_file_pos = None;
+                remove_file_no_symlink(&v.path)?;
                 v.deleted = true;
                 self.vols_deleted += 1;
                 let newly_freed = v.end.saturating_sub(self.freed_to.max(v.start));
@@ -132,11 +152,21 @@ impl SevenZSource {
                 let local_end = target - v.start;
                 if local_end > local_start {
                     drop(v.file.take());
+                    self.cached_file_pos = None;
+                    v.block_size_cache = None;
                     let mut sparse = v.sparse_marked;
+                    // Capture the cache before `open_vol` borrows `v` mutably.
+                    let mut block_size_cache = v.block_size_cache;
                     let f = Self::open_vol(v, true)?;
-                    let res =
-                        punch_hole_range(f, &mut sparse, local_start, local_end - local_start);
+                    let res = punch_hole_range(
+                        f,
+                        &mut sparse,
+                        &mut block_size_cache,
+                        local_start,
+                        local_end - local_start,
+                    );
                     v.sparse_marked = sparse;
+                    v.block_size_cache = block_size_cache;
                     match res {
                         Ok(punched_local) => {
                             let actual_global = v.start + punched_local.unwrap_or(local_end);
@@ -170,8 +200,8 @@ impl SevenZSource {
     fn finish(&mut self) -> io::Result<()> {
         for v in &mut self.vols {
             let _ = v.file.take();
-            if !self.keep && !v.deleted && v.path.exists() {
-                fs::remove_file(&v.path)?;
+            if !self.keep && !v.deleted {
+                remove_file_no_symlink(&v.path)?;
                 v.deleted = true;
                 self.vols_deleted += 1;
             }
@@ -200,9 +230,18 @@ impl Read for SevenZSource {
         let max_in_vol = (v.end - self.pos) as usize;
         let want = buf.len().min(max_in_vol);
         let writable = self.punch_active && self.allow_punch;
-        let f = Self::open_vol(v, writable)?;
-        f.seek(SeekFrom::Start(local_off))?;
-        let n = f.read(&mut buf[..want])?;
+        // Check the cache before taking the mutable borrow: sequential reads
+        // then skip the redundant `seek()` syscall entirely. The borrow is
+        // released by the inner block so the cache can be updated afterwards.
+        let need_seek = self.cached_file_pos != Some((idx, local_off));
+        let n = {
+            let f = Self::open_vol(v, writable)?;
+            if need_seek {
+                f.seek(SeekFrom::Start(local_off))?;
+            }
+            f.read(&mut buf[..want])?
+        };
+        self.cached_file_pos = Some((idx, local_off + n as u64));
         self.pos += n as u64;
         self.maybe_reclaim()?;
         Ok(n)
@@ -223,13 +262,15 @@ impl Seek for SevenZSource {
             ));
         }
         self.pos = (next as u64).min(self.total_size);
+        self.cached_file_pos = None;
         Ok(self.pos)
     }
 }
 
 /// Validate the `.7z` header (and password, if encrypted) without modifying any files.
-/// Returns `(blocks.len(), uncompressed_bytes, max_block_uncompressed_bytes)`.
-pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64, u64)> {
+/// Returns the parsed `Archive` (so callers can skip a second header parse) plus
+/// `(blocks.len(), uncompressed_bytes, max_block_uncompressed_bytes)`.
+pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(Archive, usize, u64, u64)> {
     let mut src = SevenZSource::open(vols, 64 << 20, false, true)?;
     let pw = password.map_or_else(Password::empty, Password::from);
     let ar = Archive::read(&mut src, &pw).map_err(|e| match e {
@@ -293,7 +334,8 @@ pub fn preflight(vols: &[PathBuf], password: Option<&str>) -> Result<(usize, u64
         .map(|b| b.get_unpack_size())
         .max()
         .unwrap_or(0);
-    Ok((ar.blocks.len(), uncompressed, max_block))
+    let n_blocks = ar.blocks.len();
+    Ok((ar, n_blocks, uncompressed, max_block))
 }
 
 /// Virtual `Read + Seek` view presenting cached `sig_header` + `next_header` so
@@ -375,6 +417,7 @@ pub fn extract(
         password,
         verbose,
         None,
+        None,
     )
 }
 
@@ -388,10 +431,14 @@ pub fn extract_with_keep(
     password: Option<&str>,
     verbose: bool,
     progress_tx: Option<Sender<ProgressEvent>>,
+    pre_parsed: Option<Archive>,
 ) -> Result<(Summary, u64, bool)> {
     let mut src = SevenZSource::open(vols, chunk, allow_punch, keep)?;
     let pw = password.map_or_else(Password::empty, Password::from);
-    let archive = Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?;
+    let archive = match pre_parsed {
+        Some(a) => a,
+        None => Archive::read(&mut src, &pw).map_err(|e| anyhow!("{e}"))?,
+    };
 
     let single_stream_blocks = archive.blocks.len() == archive.pack_sizes().len();
     src.punch_active = !keep && single_stream_blocks;
@@ -414,7 +461,7 @@ pub fn extract_with_keep(
     let mut reader = ArchiveReader::from_archive(archive, src, pw);
     let mut sum = Summary::default();
     let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let mut pipe: Option<crate::io::writer::PipeWriter> = None;
 
     let res: Result<()> = (|| {
         reader
@@ -426,6 +473,7 @@ pub fn extract_with_keep(
                 if verbose {
                     eprintln!("\n  {}", entry.name());
                 }
+                ensure_no_symlink_ancestors(out, &dest, true).map_err(io::Error::other)?;
                 if entry.is_directory() {
                     fs::create_dir_all(&dest)?;
                     sum.dirs += 1;
@@ -437,8 +485,8 @@ pub fn extract_with_keep(
                 let decl_size = entry.size();
                 let file = create_output_file(&dest).map_err(io::Error::other)?;
                 let mut sink = if decl_size >= PIPE_THRESHOLD {
-                    pipe.begin_file_sized(file, decl_size)?;
-                    OutSink::Pipelined(&mut pipe)
+                    lazy_pipe(&mut pipe).begin_file_sized(file, decl_size)?;
+                    OutSink::Pipelined(lazy_pipe(&mut pipe))
                 } else {
                     OutSink::Direct(BufWriter::with_capacity(
                         (decl_size as usize).clamp(4096, 256 * 1024),
@@ -474,7 +522,7 @@ pub fn extract_with_keep(
                 Ok(true)
             })
             .map_err(|e| anyhow!("{e}"))?;
-        pipe.finish_all()?;
+        finish_lazy_pipe(&mut pipe)?;
         Ok(())
     })();
 
@@ -521,6 +569,7 @@ pub fn try_extract_reverse(
     verbose: bool,
     resume: Option<Journal>,
     progress_tx: Option<Sender<ProgressEvent>>,
+    pre_parsed: Option<Archive>,
 ) -> Result<Option<Summary>> {
     let pw = password.map_or_else(Password::empty, Password::from);
     let (block_starts, completed_blocks, archive) = if let Some(Journal::ReverseSevenZ {
@@ -559,7 +608,10 @@ pub fn try_extract_reverse(
         rvs.read_exact(&mut next_header)?;
 
         rvs.seek(SeekFrom::Start(0))?;
-        let ar = Archive::read(&mut *rvs, &pw).map_err(|e| anyhow!("{e}"))?;
+        let ar = match pre_parsed {
+            Some(a) => a,
+            None => Archive::read(&mut *rvs, &pw).map_err(|e| anyhow!("{e}"))?,
+        };
         if ar.blocks.len() <= 1 || ar.blocks.len() != ar.pack_sizes().len() {
             return Ok(None);
         }
@@ -618,6 +670,7 @@ pub fn try_extract_reverse(
                 continue;
             }
             let dest = safe_join(out, entry.name())?;
+            ensure_no_symlink_ancestors(out, &dest, true)?;
             if entry.is_directory() {
                 fs::create_dir_all(&dest)?;
                 sum.dirs += 1;
@@ -634,13 +687,27 @@ pub fn try_extract_reverse(
     let workers = rayon::current_num_threads().max(1);
     let total_blocks = archive.blocks.len();
     let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
-    let total_size: u64 = vol_sizes.iter().sum();
+    let total_size: u64 = vol_sizes
+        .iter()
+        .try_fold(0u64, |a, &b| a.checked_add(b))
+        .ok_or_else(|| anyhow!("volume sizes overflow u64"))?;
+    if completed_blocks > total_blocks {
+        anyhow::bail!(
+            "journal completed_blocks {completed_blocks} exceeds block count {total_blocks}"
+        );
+    }
     // Blocks are consumed from the back, so a resume has already consumed
     // everything from `block_starts[len - completed_blocks]` to the end.
     let initial_done = if completed_blocks == 0 {
         0
     } else {
-        total_size.saturating_sub(block_starts[block_starts.len() - completed_blocks])
+        let start = block_starts
+            .get(block_starts.len().saturating_sub(completed_blocks))
+            .copied()
+            .ok_or_else(|| {
+                anyhow!("journal completed_blocks {completed_blocks} is out of bounds")
+            })?;
+        total_size.saturating_sub(start)
     };
     // LiveReporter so the bar moves inside a batch too: the batch-end
     // report alone would make a 20-block archive show five leaps.
@@ -688,6 +755,7 @@ pub fn try_extract_reverse(
                     if verbose {
                         eprintln!("\n  {}", entry.name());
                     }
+                    ensure_no_symlink_ancestors(out, &dest, true).map_err(io::Error::other)?;
                     if entry.is_directory() {
                         fs::create_dir_all(&dest)?;
                         return Ok(true);
@@ -897,8 +965,8 @@ mod tests {
         let out = base.join("out");
         fs::create_dir_all(&out).unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let res =
-            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, None, None).unwrap();
+        let res = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, None, None, None)
+            .unwrap();
         if let Some(sum) = res {
             assert_eq!(sum.files, 2);
             assert!(!p7z.exists());
@@ -954,7 +1022,9 @@ mod tests {
         let bad_out = base.join("not_a_dir");
         fs::write(&bad_out, b"block me").unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let fresh = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None);
+        let fresh = try_extract_reverse(
+            &mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None, None,
+        );
         assert!(
             fresh.is_err(),
             "fresh run against an invalid output dir must fail; Ok(None) would mean the archive \n             is single-block and reverse mode never applied"
@@ -974,9 +1044,20 @@ mod tests {
         let out = base.join("out");
         fs::create_dir_all(&out).unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j), None)
-            .expect("resume from a fresh journal must succeed")
-            .expect("multi-block archive should use reverse mode");
+        let sum = try_extract_reverse(
+            &mut rvs,
+            &jp,
+            &vp,
+            &vs,
+            &out,
+            None,
+            false,
+            Some(j),
+            None,
+            None,
+        )
+        .expect("resume from a fresh journal must succeed")
+        .expect("multi-block archive should use reverse mode");
         assert_eq!(sum.files, N as u64);
         for &i in &[0usize, N / 2, N - 1] {
             let name = format!("file_{:04}.bin", i);
@@ -1029,8 +1110,10 @@ mod tests {
         fs::write(&bad_out, b"block me").unwrap();
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
         assert!(
-            try_extract_reverse(&mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None)
-                .is_err()
+            try_extract_reverse(
+                &mut rvs, &jp, &vp, &vs, &bad_out, None, false, None, None, None
+            )
+            .is_err()
         );
         assert!(jp.exists());
 
@@ -1060,9 +1143,20 @@ mod tests {
         // Resume must extract the single remaining block and finish cleanly.
         let j = journal::load(&jp).unwrap().expect("journal must load");
         let mut rvs = ReverseVolSet::open(vec![p7z.clone()], &vs).unwrap();
-        let sum = try_extract_reverse(&mut rvs, &jp, &vp, &vs, &out, None, false, Some(j), None)
-            .expect("resume after a partial crash must succeed")
-            .expect("multi-block archive should use reverse mode");
+        let sum = try_extract_reverse(
+            &mut rvs,
+            &jp,
+            &vp,
+            &vs,
+            &out,
+            None,
+            false,
+            Some(j),
+            None,
+            None,
+        )
+        .expect("resume after a partial crash must succeed")
+        .expect("multi-block archive should use reverse mode");
         assert_eq!(sum.files, 1);
         assert_eq!(fs::read(out.join("file_0000.bin")).unwrap(), payloads[0]);
         assert_eq!(fs::read(out.join("file_0999.bin")).unwrap(), payloads[999]);
@@ -1121,6 +1215,7 @@ mod tests {
                 Some("pw123"),
                 false,
                 None,
+                None,
                 None
             )
             .is_err()
@@ -1140,6 +1235,7 @@ mod tests {
             Some("pw123"),
             false,
             Some(j),
+            None,
             None,
         )
         .expect("resume of an encrypted-header archive must succeed")
@@ -1269,6 +1365,7 @@ mod tests {
             None,
             false,
             Some(tx),
+            None,
         )
         .unwrap();
         assert_eq!(sum.files, 1);

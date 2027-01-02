@@ -45,12 +45,18 @@ Whole volumes are deleted as soon as they are exhausted; the final volume is del
 
 ## Benchmarks
 
+> [!NOTE]
+> These numbers were measured with **rzr 0.9.1** (pre-1.0). They are kept for
+> reference only; they have **not** been re-measured on the current 1.1.0
+> build and should not be quoted as current performance. Re-measure with
+> `test-data/make_benchmarks.py` (below) before citing them.
+
 Measured on Windows 11 (Build 26300, NTFS), AMD Ryzen 9 9950X3D (16C/32T), 64 GiB RAM, Crucial T500 4TB NVMe SSD (`CT4000T500SSD3`), with `sync_all()` and `sync_dir()` enabled:
 
-- **Methodology:** Warm OS page cache, fresh archive copy per run, 2 timed runs averaged per workload (`rzr -y`)
+- **Methodology:** Warm OS page cache, fresh archive copy per run, 2 timed runs averaged per workload (`rzr -y`). No baseline extractors (`unzip`, `7z`, `tar`) were measured alongside, so the table shows absolute times only. For a fair comparison, time the same workload with each tool on a fresh copy and report the median of ≥ 5 runs.
 - **Payload:** Mixed-entropy data (50% random + 50% repeating pattern), 8 × 192 MiB files (1.5 GiB) for large-file tests; 2,000 × 128 KiB files (250 MiB) for small-file tests; 4 × 192 MiB files (768 MiB) for AES-256 ZIP
 
-| Workload | Time (`rzr 0.9.1`) | Throughput |
+| Workload | Time (`rzr 0.9.1`, warm cache) | Throughput |
 |---|---|---|
 | **Deflate ZIP (1.5 GiB)** | **0.577 s** | 2,663.7 MiB/s |
 | **Stored ZIP (1.5 GiB)** | **0.734 s** | 2,093.5 MiB/s |
@@ -60,10 +66,26 @@ Measured on Windows 11 (Build 26300, NTFS), AMD Ryzen 9 9950X3D (16C/32T), 64 Gi
 | **TAR.GZ (1.5 GiB)** | **1.332 s** | 1,152.9 MiB/s |
 | **Multi-block 7z (1.5 GiB)** | **0.560 s** | 2,744.3 MiB/s |
 
-On sustained **56 GiB** (~60.1 GB, 8 × 7 GiB) archives exceeding RAM page cache on `D:\`:
+The 56 GiB runs below are **cold-cache** (archive larger than the 64 GiB RAM
+page cache could hold, so sustained disk throughput dominates) on `D:\`, 8 × 7 GiB
+files, single timed run each, `rzr 0.9.1`:
 - **Deflate ZIP (56 GiB):** `45.44 s` (`1,261.9 MiB/s`)
 - **Stored ZIP (56 GiB):** `52.29 s` (`1,096.5 MiB/s`)
 - **Plain TAR (56 GiB):** `50.40 s` (`1,137.7 MiB/s`)
+
+### Reproducing the workloads
+
+`test-data/make_benchmarks.py` generates the payloads deterministically
+(fixed seeds) and packs them into the formats above:
+
+```sh
+python3 test-data/make_benchmarks.py --out bench --large   # 1.5 GiB / 768 MiB / 250 MiB
+python3 test-data/make_benchmarks.py --out bench --huge    # 56 GiB (needs ~56 GiB free)
+```
+
+The 7z workload needs `pip install py7zr`; the AES-256 workload needs
+`pip install zip`. Then time each archive with a fresh copy per run and
+report the median of ≥ 5 runs, e.g. `time rzr -y bench/deflate-1.5gib.zip`.
 
 ## Supported Formats
 
@@ -85,7 +107,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 
 ## Download & Verify
 
-Prebuilt CLI (`rzr-1.0.0-<platform>`) and desktop GUI (`rzr-gui-1.0.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+Prebuilt CLI (`rzr-1.1.0-<platform>`) and desktop GUI (`rzr-gui-1.1.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
 
 - **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
 - **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
@@ -122,6 +144,11 @@ cargo lite
 # CLI + Desktop GUI
 cargo full
 # binaries: target/release/rzr and target/release/rzr-gui (.exe on Windows)
+
+# GUI only (built with `--profile gui-release`, panic = "unwind" so
+# in-process extraction panics are catchable instead of aborting the app)
+cargo gui
+# binary: target/gui-release/rzr-gui (.exe on Windows)
 ```
 
 For `.rar` archives, install `unrar` or WinRAR (`rzr --install-unrar`, `sudo pacman -S unrar`, `sudo apt install unrar`, or `winget install RARLab.WinRAR` on Windows; `UnRAR.exe` is auto-detected from `PATH`, the executable directory, `./unrar.exe`, `%LOCALAPPDATA%\rzr\unrar`, or standard WinRAR install folders, or you can pass `--unrar PATH`).
