@@ -251,6 +251,24 @@ impl PipeWriter {
     }
 }
 
+/// Lazily construct the pipelined writer on first use. `PipeWriter::new()`
+/// spawns a thread and allocates a zeroed buffer pool (up to ~256 MiB by
+/// default), which must not be paid for archives whose entries are all
+/// below `PIPE_THRESHOLD` or for small archives where `Direct` sinks are
+/// used throughout.
+pub(crate) fn lazy_pipe(pipe: &mut Option<PipeWriter>) -> &mut PipeWriter {
+    pipe.get_or_insert_with(PipeWriter::new)
+}
+
+/// Finish a lazily-constructed pipelined writer if one was ever created.
+pub(crate) fn finish_lazy_pipe(pipe: &mut Option<PipeWriter>) -> io::Result<()> {
+    if let Some(p) = pipe.as_mut() {
+        p.finish_all()
+    } else {
+        Ok(())
+    }
+}
+
 impl Drop for PipeWriter {
     fn drop(&mut self) {
         drop(self.msg_tx.take());
@@ -319,6 +337,15 @@ pub(crate) fn create_output_file(dest: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Refuse to follow a pre-planted symlink at the destination: a
+        // symlink inside the output tree must never redirect a truncate
+        // outside it.
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -333,6 +360,13 @@ pub(crate) fn create_output_file(dest: &Path) -> Result<File> {
 pub(crate) fn open_resume_output_file(dest: &Path, written: u64) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Resume must reopen the file the journal actually wrote, not a
+        // symlink swapped in after a crash.
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -404,6 +438,35 @@ fn is_dot_dot_component(part: &str) -> bool {
     let dots = part.chars().filter(|c| *c == '.').count();
     let only_dots_and_spaces = part.chars().all(|c| c == '.' || c == ' ');
     only_dots_and_spaces && dots >= 2
+}
+
+/// Refuse to create directories through a symlinked ancestor inside `root`.
+/// `create_dir_all` follows symlinked directories, so a pre-planted symlink
+/// (`sub -> /home/victim`) would redirect every file written under it.
+/// Call before `create_dir_all(parent)` for every format; TAR's forward
+/// path already does this via `ensure_no_symlink_ancestors`.
+pub(crate) fn ensure_no_symlink_ancestors(
+    root: &Path,
+    path: &Path,
+    check_leaf: bool,
+) -> Result<()> {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut cur = root.to_path_buf();
+    let total = rel.components().count();
+    let limit = if check_leaf {
+        total
+    } else {
+        total.saturating_sub(1)
+    };
+    for comp in rel.components().take(limit) {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            bail!("refusing to traverse symlinked path: {}", cur.display());
+        }
+    }
+    Ok(())
 }
 
 /// Join an archive entry name onto `root`, refusing anything that would escape it

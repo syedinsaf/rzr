@@ -67,6 +67,24 @@ struct OpenVol {
     file: File,
     sparse_marked: bool,
     freed_to: u64,
+    /// macOS `f_frsize` for this volume's filesystem, cached so `punch_hole_range`
+    /// does not pay an `fstatvfs` syscall per chunk. Immutable while the fd is open.
+    block_size_cache: Option<u64>,
+}
+
+/// Delete a volume file without following a symlink swapped in after the
+/// volume was opened. Refuses (rather than deleting the symlink's target)
+/// when the final path component is a symlink; a missing file is a no-op.
+pub(crate) fn remove_file_no_symlink(p: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to delete {}: it is a symlink", p.display()),
+        )),
+        Ok(_) => fs::remove_file(p),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Copy an io::Error for cross-thread delivery. io::Error is not Clone, so
@@ -127,6 +145,7 @@ impl AsyncIo {
                             file: f,
                             sparse_marked: false,
                             freed_to: off,
+                            block_size_cache: None,
                         });
                     }
                     Ok(())
@@ -152,6 +171,7 @@ impl AsyncIo {
                                 match punch_hole_range(
                                     &ov.file,
                                     &mut ov.sparse_marked,
+                                    &mut ov.block_size_cache,
                                     start,
                                     off_end - start,
                                 ) {
@@ -181,7 +201,7 @@ impl AsyncIo {
                             && let Some(ov) = open_vols[vol_idx].take()
                         {
                             drop(ov.file);
-                            if delete && let Err(e) = fs::remove_file(&ov.path) {
+                            if delete && let Err(e) = remove_file_no_symlink(&ov.path) {
                                 *fatal_err = Some(e);
                             }
                         }
@@ -321,11 +341,20 @@ fn open_sequential(p: &Path, writable: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(writable);
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Pin the file by name without following a symlink swapped in
+        // between discovery and open: a volume that is (or becomes) a
+        // symlink fails closed instead of reading/writing its target.
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
     let f = opts
@@ -345,6 +374,10 @@ pub struct VolumeReader {
     cur: Option<(PathBuf, File)>,
     cur_vol_start: u64,
     sparse_marked: bool,
+    /// macOS `f_frsize` for the currently open volume's filesystem, cached so
+    /// `punch_hole_range` does not pay an `fstatvfs` syscall per chunk.
+    /// Reset in `open_next` on every volume switch.
+    block_size_cache: Option<u64>,
     buf: Vec<u8>,
     chunk_size: usize,
     pos: usize,
@@ -406,6 +439,7 @@ impl VolumeReader {
             cur: None,
             cur_vol_start: 0,
             sparse_marked: false,
+            block_size_cache: None,
             buf,
             chunk_size: chunk,
             pos: 0,
@@ -460,6 +494,7 @@ impl VolumeReader {
             cur: None,
             cur_vol_start: 0,
             sparse_marked: false,
+            block_size_cache: None,
             buf,
             chunk_size: chunk,
             pos: 0,
@@ -541,6 +576,7 @@ impl VolumeReader {
             cur: None,
             cur_vol_start: start,
             sparse_marked: false,
+            block_size_cache: None,
             buf,
             chunk_size: chunk,
             pos: 0,
@@ -668,13 +704,13 @@ impl VolumeReader {
             if let Some(vol_idx) = self.async_cur_vol.take()
                 && delete
             {
-                fs::remove_file(&self.vols[vol_idx])?;
+                remove_file_no_symlink(&self.vols[vol_idx])?;
                 self.notify_first_reclaim()?;
             }
         } else if let Some((p, f)) = self.cur.take() {
             drop(f);
             if delete {
-                fs::remove_file(&p)?;
+                remove_file_no_symlink(&p)?;
                 self.notify_first_reclaim()?;
             }
         }
@@ -713,6 +749,7 @@ impl VolumeReader {
 
         self.cur = Some((p, f));
         self.sparse_marked = false;
+        self.block_size_cache = None;
         self.file_off = 0;
         self.freed_to = 0;
         Ok(())
@@ -745,8 +782,13 @@ impl VolumeReader {
             let file = &mut self.cur.as_mut().unwrap().1;
             match self.mode {
                 Mode::Punch => {
-                    match punch_hole_range(file, &mut self.sparse_marked, start, punch_end - start)
-                    {
+                    match punch_hole_range(
+                        file,
+                        &mut self.sparse_marked,
+                        &mut self.block_size_cache,
+                        start,
+                        punch_end - start,
+                    ) {
                         Ok(punched_end) => {
                             let actual_end = punched_end.unwrap_or(punch_end);
                             if actual_end > start {
@@ -978,7 +1020,7 @@ impl VolumeReader {
                 let (p, f) = self.cur.take().unwrap();
                 drop(f);
                 if self.mode != Mode::Keep {
-                    fs::remove_file(&p)?;
+                    remove_file_no_symlink(&p)?;
                     self.vols_deleted += 1;
                     self.notify_first_reclaim()?;
                 }
@@ -1154,7 +1196,48 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// Leaves the cursor at offset 0. `scratch` must not be empty.
 fn shift_head(f: &mut File, n: u64, scratch: &mut [u8]) -> io::Result<()> {
     let len = f.metadata()?.len();
-    let (mut r, mut w) = (n, 0u64);
+    // Linux fast path: `copy_file_range` moves data within the same file
+    // without a userspace round-trip, so the shift fallback is O(n) per
+    // chunk instead of O(n) per chunk *through a small scratch buffer*.
+    // Falls back to the portable loop when the syscall is unavailable or
+    // returns an error (e.g. unsupported filesystem). The portable loop
+    // resumes from wherever the fast path stopped, so a partial fast-path
+    // copy is never shifted twice.
+    #[cfg(target_os = "linux")]
+    let resume_from = {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`;
+        // the source and destination are the same file, and the ranges do not
+        // overlap (dst < src, enforced by `n > 0` and the loop below).
+        unsafe {
+            let fd = f.as_raw_fd();
+            // `off64_t` is `i64` on Linux; use signed offsets for the
+            // syscall and track the u64 positions alongside.
+            let mut r_off: i64 = n as i64;
+            let mut w_off: i64 = 0;
+            let mut ok = true;
+            while (r_off as u64) < len {
+                let remaining = len - r_off as u64;
+                let copied =
+                    libc::copy_file_range(fd, &mut r_off, fd, &mut w_off, remaining as usize, 0);
+                if copied <= 0 {
+                    ok = false;
+                    break;
+                }
+            }
+            let r = r_off as u64;
+            let w = w_off as u64;
+            if ok {
+                f.set_len(w)?;
+                f.seek(SeekFrom::Start(0))?;
+                return Ok(());
+            }
+            (r, w)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let resume_from = (n, 0u64);
+    let (mut r, mut w) = resume_from;
     while r < len {
         let want = scratch.len().min((len - r) as usize);
         f.seek(SeekFrom::Start(r))?;
@@ -1201,6 +1284,7 @@ pub(crate) fn hint_sequential_file(f: &File) {
 pub(crate) fn punch_hole_range(
     f: &File,
     _sparse_marked: &mut bool,
+    _block_size_cache: &mut Option<u64>,
     off: u64,
     len: u64,
 ) -> io::Result<Option<u64>> {
@@ -1235,6 +1319,7 @@ pub(crate) fn punch_hole_range(
 pub(crate) fn punch_hole_range(
     f: &File,
     sparse_marked: &mut bool,
+    _block_size_cache: &mut Option<u64>,
     off: u64,
     len: u64,
 ) -> io::Result<Option<u64>> {
@@ -1319,23 +1404,30 @@ pub(crate) fn punch_hole_range(
 pub(crate) fn punch_hole_range(
     f: &File,
     _sparse_marked: &mut bool,
+    block_size_cache: &mut Option<u64>,
     off: u64,
     len: u64,
 ) -> io::Result<Option<u64>> {
     use std::os::unix::io::AsRawFd;
 
     let fd = f.as_raw_fd();
-    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `fd` is a valid open descriptor and `st` points to writable `statvfs` storage.
-    let blk = unsafe {
-        if libc::fstatvfs(fd, st.as_mut_ptr()) == 0 {
-            let st = st.assume_init();
-            #[allow(clippy::unnecessary_cast)]
-            (st.f_frsize as u64).max(4096)
-        } else {
-            4096
-        }
-    };
+    // `f_frsize` is a property of the filesystem the fd points at and cannot
+    // change while the fd is open, so query it once and reuse the cached value.
+    if block_size_cache.is_none() {
+        let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `fd` is a valid open descriptor and `st` points to writable `statvfs` storage.
+        let blk = unsafe {
+            if libc::fstatvfs(fd, st.as_mut_ptr()) == 0 {
+                let st = st.assume_init();
+                #[allow(clippy::unnecessary_cast)]
+                (st.f_frsize as u64).max(4096)
+            } else {
+                4096
+            }
+        };
+        *block_size_cache = Some(blk);
+    }
+    let blk = block_size_cache.unwrap_or(4096);
 
     let align_up = |v: u64| v.div_ceil(blk) * blk;
     let align_down = |v: u64| (v / blk) * blk;
@@ -1365,6 +1457,7 @@ pub(crate) fn punch_hole_range(
 pub(crate) fn punch_hole_range(
     _f: &File,
     _sparse_marked: &mut bool,
+    _block_size_cache: &mut Option<u64>,
     _off: u64,
     _len: u64,
 ) -> io::Result<Option<u64>> {
@@ -1474,13 +1567,21 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
 pub fn probe_punch_supported(dir: &Path) -> bool {
     let probe = dir.join(format!(".rzr_punch_probe_{}", std::process::id()));
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(true);
+    // create_new + O_NOFOLLOW: never follow a pre-existing symlink planted at
+    // the predictable probe name; if one exists, fail closed.
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
     let Ok(f) = opts.open(&probe) else {
         return false;
     };
     let ok = if f.set_len(4096).is_ok() {
         let mut sparse = false;
-        punch_hole_range(&f, &mut sparse, 0, 4096).is_ok()
+        let mut block_size_cache = None;
+        punch_hole_range(&f, &mut sparse, &mut block_size_cache, 0, 4096).is_ok()
     } else {
         false
     };
@@ -1500,6 +1601,10 @@ pub struct ReverseVolSet {
     pos: u64,
     total_orig_size: u64,
     pub reclaimed_total: u64,
+    /// Cached file position for the currently open volume, so sequential
+    /// `read()` calls skip the redundant `seek()` syscall. `None` means
+    /// the cached position is unknown (after a seek or volume switch).
+    cached_file_pos: Option<(usize, u64)>,
 }
 
 impl ReverseVolSet {
@@ -1534,6 +1639,7 @@ impl ReverseVolSet {
             pos: 0,
             total_orig_size: off,
             reclaimed_total: 0,
+            cached_file_pos: None,
         })
     }
 
@@ -1549,11 +1655,18 @@ impl ReverseVolSet {
         if self.files[idx].is_none() {
             let mut opts = OpenOptions::new();
             opts.read(true).write(!self.read_only);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Do not follow a symlink swapped in after discovery.
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-                opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let f = opts.open(&self.vols[idx]).map_err(|e| {
                 io::Error::new(e.kind(), format!("{}: {e}", self.vols[idx].display()))
@@ -1572,9 +1685,11 @@ impl ReverseVolSet {
             }
             let start = self.starts[idx];
             if new_global_end <= start {
-                let cur_len = fs::metadata(&self.vols[idx]).map(|m| m.len()).unwrap_or(0);
+                let cur_len = fs::symlink_metadata(&self.vols[idx])
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let _ = self.files[idx].take();
-                fs::remove_file(&self.vols[idx])?;
+                remove_file_no_symlink(&self.vols[idx])?;
                 self.deleted[idx] = true;
                 self.reclaimed_total += cur_len;
             } else {
@@ -1595,9 +1710,11 @@ impl ReverseVolSet {
     pub fn delete_all(&mut self) -> io::Result<()> {
         for idx in (0..self.vols.len()).rev() {
             let _ = self.files[idx].take();
-            if !self.deleted[idx] && self.vols[idx].exists() {
-                let cur_len = fs::metadata(&self.vols[idx]).map(|m| m.len()).unwrap_or(0);
-                fs::remove_file(&self.vols[idx])?;
+            if !self.deleted[idx] {
+                let cur_len = fs::symlink_metadata(&self.vols[idx])
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                remove_file_no_symlink(&self.vols[idx])?;
                 self.deleted[idx] = true;
                 self.reclaimed_total += cur_len;
             }
@@ -1623,9 +1740,19 @@ impl Read for ReverseVolSet {
         }
         let local_off = self.pos - self.starts[idx];
         let want = buf.len().min((self.ends[idx] - self.pos) as usize);
-        let f = self.ensure_file(idx)?;
-        f.seek(SeekFrom::Start(local_off))?;
-        let n = f.read(&mut buf[..want])?;
+        // Check the cache before taking the mutable borrow: sequential
+        // reads then skip the redundant `seek()` syscall entirely. The
+        // borrow is released by the inner block so the cache can be
+        // updated afterwards.
+        let need_seek = self.cached_file_pos != Some((idx, local_off));
+        let n = {
+            let f = self.ensure_file(idx)?;
+            if need_seek {
+                f.seek(SeekFrom::Start(local_off))?;
+            }
+            f.read(&mut buf[..want])?
+        };
+        self.cached_file_pos = Some((idx, local_off + n as u64));
         self.pos += n as u64;
         Ok(n)
     }
@@ -1645,6 +1772,7 @@ impl Seek for ReverseVolSet {
             ));
         }
         self.pos = (next as u64).min(self.total_orig_size);
+        self.cached_file_pos = None;
         Ok(self.pos)
     }
 }
@@ -1671,6 +1799,7 @@ mod tests {
             cur: None,
             cur_vol_start: 0,
             sparse_marked: false,
+            block_size_cache: None,
             buf: Vec::new(),
             chunk_size: 64 << 10,
             pos: 0,
@@ -1846,7 +1975,8 @@ mod tests {
         let expected_code = {
             let ro = File::open(&vol).unwrap();
             let mut sparse_marked = false;
-            match punch_hole_range(&ro, &mut sparse_marked, 0, 4096) {
+            let mut block_size_cache = None;
+            match punch_hole_range(&ro, &mut sparse_marked, &mut block_size_cache, 0, 4096) {
                 Err(e) => e.raw_os_error(),
                 Ok(_) => None,
             }

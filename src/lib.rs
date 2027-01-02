@@ -531,8 +531,13 @@ pub fn probe_archive_with_options(archive: &Path, opts: ProbeOptions<'_>) -> Res
             );
         }
         let (vpaths, vsizes) = journal_vols(&j);
+        let vols: Vec<PathBuf> = vpaths.iter().map(PathBuf::from).collect();
+        // The probe must not report a journal as resumable when its volumes
+        // do not belong to the invoked archive set or no longer hold the
+        // region the journal needs.
+        verify_resume_identity(archive, &j, &vols, vsizes)?;
+        validate_resume_volumes(&j, &vols, vsizes)?;
         let total_size: u64 = vsizes.iter().sum();
-        let vols = vpaths.iter().map(PathBuf::from).collect();
         let label = match j {
             Journal::ReverseZip { .. } | Journal::ForwardZip { .. } => "ZIP (Resume)",
             Journal::ReverseTar { .. } => "TAR (Resume)",
@@ -633,7 +638,7 @@ pub fn probe_archive_with_options(archive: &Path, opts: ProbeOptions<'_>) -> Res
             }
         }
         Family::SevenZ => {
-            let (blocks, uncomp, max_block) = sevenz::preflight(&set.vols, password)
+            let (_archive, blocks, uncomp, max_block) = sevenz::preflight(&set.vols, password)
                 .context("pre-flight check failed, nothing was touched")?;
             let eff_headroom = if keep {
                 headroom
@@ -820,6 +825,10 @@ pub fn extract_with_progress(
     let jpath = journal::journal_path(&set.dir, &set.base);
     let pw = opts.password.as_deref();
 
+    // Parsed once by the preflight above (when it runs) and threaded into the
+    // SevenZ extractors so the header is not decoded a second time.
+    let mut sevenz_parsed: Option<sevenz::Archive> = None;
+
     let punch_ok = !opts.keep && !opts.no_punch && reader::probe_punch_supported(&set.dir);
     let prefer_reverse = !opts.keep && (opts.reverse || !punch_ok);
 
@@ -842,8 +851,9 @@ pub fn extract_with_progress(
                     .context("pre-flight capacity check failed, nothing was touched")?;
             }
         } else if set.family == Family::SevenZ {
-            let (_, uncomp, max_block) = sevenz::preflight(&set.vols, pw)
+            let (parsed_archive, _, uncomp, max_block) = sevenz::preflight(&set.vols, pw)
                 .context("pre-flight check failed, nothing was touched")?;
+            sevenz_parsed = Some(parsed_archive);
             let eff_headroom = if opts.keep {
                 opts.chunk as u64
             } else {
@@ -1049,7 +1059,12 @@ pub fn extract_with_progress(
         }
         Family::SevenZ => {
             if !opts.keep {
-                let (blocks, _, _) = sevenz::preflight(&set.vols, pw)?;
+                // `blocks` is already known when preflight ran; only re-parse
+                // when `--skip-preflight` was given.
+                let blocks = match &sevenz_parsed {
+                    Some(a) => a.blocks.len(),
+                    None => sevenz::preflight(&set.vols, pw)?.1,
+                };
                 if blocks <= 1 && !opts.allow_unrecoverable {
                     anyhow::bail!(
                         "solid/single-block 7z archive cannot be resumed if interrupted; pass --allow-unrecoverable to proceed destructively or -k/--keep to preserve the archive"
@@ -1067,6 +1082,7 @@ pub fn extract_with_progress(
                     opts.verbose,
                     None,
                     progress_tx.clone(),
+                    sevenz_parsed.take(),
                 )? {
                     return Ok(sum);
                 }
@@ -1082,6 +1098,7 @@ pub fn extract_with_progress(
                 pw,
                 opts.verbose,
                 progress_tx.clone(),
+                sevenz_parsed.take(),
             )?;
             // The fallback extractor reports live progress itself (uncompressed
             // bytes written) and emits a final event on completion, so there
@@ -1120,6 +1137,79 @@ pub fn extract_with_progress(
     }
 }
 
+/// Bind a journal to the archive the user invoked: every recorded volume must
+/// classify to the same base name and naming scheme as the invoked file, in
+/// strictly increasing order, and the journal's family must match the
+/// invoked file's family. This runs before any file is touched and does not
+/// require any volume to still exist (reverse extraction deletes trailing
+/// volumes), so a journal cannot be replayed against a different archive set
+/// that merely happens to sit in the same directory.
+fn verify_resume_identity(
+    archive: &Path,
+    j: &Journal,
+    vols: &[PathBuf],
+    vsizes: &[u64],
+) -> Result<()> {
+    if vols.is_empty() || vols.len() != vsizes.len() {
+        anyhow::bail!(
+            "journal volume lists are inconsistent ({} paths, {} sizes)",
+            vols.len(),
+            vsizes.len()
+        );
+    }
+    let fname = archive
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("archive file name is not valid UTF-8"))?;
+    let me = names::classify(fname).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{fname}: not a recognised archive name, so the resume journal cannot be bound to it"
+        )
+    })?;
+    let family_ok = |f: Family| match j {
+        Journal::ReverseZip { .. } | Journal::ForwardZip { .. } => f == Family::Zip,
+        Journal::ReverseTar { .. } => matches!(f, Family::Tar(_)),
+        Journal::ReverseSevenZ { .. } => f == Family::SevenZ,
+        Journal::DestructiveStarted { .. } => true,
+    };
+    if !family_ok(me.style.family()) {
+        anyhow::bail!(
+            "resume journal is for a different archive family than {} ({}); refusing to resume against the wrong archive",
+            fname,
+            family_label(me.style.family()),
+        );
+    }
+    let mut prev_order: Option<u64> = None;
+    for v in vols {
+        let vname = v.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            anyhow::anyhow!("journal volume {} has a non-UTF-8 name", v.display())
+        })?;
+        let cv = names::classify(vname).ok_or_else(|| {
+            anyhow::anyhow!(
+                "journal volume {} is not a recognised volume of this archive set",
+                v.display()
+            )
+        })?;
+        if cv.style != me.style || !cv.base.eq_ignore_ascii_case(&me.base) {
+            anyhow::bail!(
+                "journal volume {} does not belong to the '{}' volume set",
+                v.display(),
+                me.base
+            );
+        }
+        if let Some(prev) = prev_order
+            && cv.order <= prev
+        {
+            anyhow::bail!(
+                "journal volume {} is out of order in the volume set",
+                v.display()
+            );
+        }
+        prev_order = Some(cv.order);
+    }
+    Ok(())
+}
+
 /// Refuse to resume when a volume no longer holds the region the journal says
 /// it still needs. Reverse extraction consumes entries from the back and
 /// truncates the volume tail as it goes, so a volume legitimately shrinks
@@ -1145,8 +1235,13 @@ fn validate_resume_volumes(j: &Journal, vols: &[PathBuf], vsizes: &[u64]) -> Res
             let cutoff = if *completed == 0 {
                 // Nothing consumed yet: the whole set is still needed.
                 u64::MAX
+            } else if let Some(prev) = entries.get(completed - 1) {
+                prev.global_lh_offset
             } else {
-                entries[completed - 1].global_lh_offset
+                return Err(anyhow::anyhow!(
+                    "journal completed {completed} is out of bounds for {} entries",
+                    entries.len()
+                ));
             };
             fill_head_needs(vsizes, cutoff, &mut needs);
         }
@@ -1155,8 +1250,13 @@ fn validate_resume_volumes(j: &Journal, vols: &[PathBuf], vsizes: &[u64]) -> Res
         } => {
             let cutoff = if *completed == 0 {
                 u64::MAX
+            } else if let Some(prev) = entries.get(completed - 1) {
+                prev.header_global_off
             } else {
-                entries[completed - 1].header_global_off
+                return Err(anyhow::anyhow!(
+                    "journal completed {completed} is out of bounds for {} entries",
+                    entries.len()
+                ));
             };
             fill_head_needs(vsizes, cutoff, &mut needs);
         }
@@ -1167,26 +1267,98 @@ fn validate_resume_volumes(j: &Journal, vols: &[PathBuf], vsizes: &[u64]) -> Res
         } => {
             let cutoff = if *completed_blocks == 0 {
                 u64::MAX
+            } else if let Some(&start) =
+                block_starts.get(block_starts.len().saturating_sub(*completed_blocks))
+            {
+                start
             } else {
-                block_starts[block_starts.len() - *completed_blocks]
+                return Err(anyhow::anyhow!(
+                    "journal completed_blocks {completed_blocks} is out of bounds for {} blocks",
+                    block_starts.len()
+                ));
             };
             fill_head_needs(vsizes, cutoff, &mut needs);
         }
         Journal::DestructiveStarted { .. } => return Ok(()),
     }
+    if vols.len() != vsizes.len() {
+        anyhow::bail!(
+            "journal volume lists are inconsistent ({} paths, {} sizes)",
+            vols.len(),
+            vsizes.len()
+        );
+    }
     for (i, min_len) in needs.iter().enumerate() {
-        let meta = match fs::metadata(&vols[i]) {
+        let meta = match fs::symlink_metadata(&vols[i]) {
             Ok(m) => m,
-            // A volume the journal already marked as freed is gone; the readers
-            // handle that. Only a present-but-short volume is a mismatch.
-            Err(_) => continue,
+            Err(_) => {
+                // A volume whose whole remaining need is already freed may be
+                // gone; the readers handle that. A missing volume that still
+                // holds un-consumed bytes is a mismatch.
+                if *min_len > 0 {
+                    anyhow::bail!(
+                        "{} is missing but the journal says at least {} bytes are still needed; the volume was removed and cannot be resumed",
+                        vols[i].display(),
+                        min_len
+                    );
+                }
+                continue;
+            }
         };
+        if meta.is_symlink() {
+            anyhow::bail!(
+                "{} is a symlink; refusing to resume through it",
+                vols[i].display()
+            );
+        }
         if meta.len() < *min_len {
             anyhow::bail!(
                 "{} is {} bytes but the journal says at least {} are still needed; the volume was replaced or truncated and cannot be resumed",
                 vols[i].display(),
                 meta.len(),
                 min_len
+            );
+        }
+        if meta.len() > vsizes[i] {
+            anyhow::bail!(
+                "{} is {} bytes but the journal recorded {} bytes; the volume was replaced with a larger file and cannot be resumed",
+                vols[i].display(),
+                meta.len(),
+                vsizes[i]
+            );
+        }
+    }
+    // For 7z reverse resume the head volume is never re-read from disk for its
+    // signature header (the cached copy is trusted), so verify the first 32
+    // bytes against the journal when the head volume still exists. This
+    // catches a head volume swapped for a different archive of the same name
+    // and size.
+    if let Journal::ReverseSevenZ { sig_header, .. } = j
+        && let Ok(m) = fs::symlink_metadata(&vols[0])
+        && !m.is_symlink()
+        && m.len() >= 32
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut f = opts.open(&vols[0])?;
+        let mut buf = [0u8; 32];
+        use std::io::Read as _;
+        f.read_exact(&mut buf)?;
+        if &buf != sig_header {
+            anyhow::bail!(
+                "{} does not match the signature header recorded in the journal; the archive was replaced and cannot be resumed",
+                vols[0].display()
             );
         }
     }
@@ -1198,7 +1370,10 @@ fn validate_resume_volumes(j: &Journal, vols: &[PathBuf], vsizes: &[u64]) -> Res
 fn fill_head_needs(vsizes: &[u64], cutoff: u64, needs: &mut [u64]) {
     let mut start = 0u64;
     for (i, &sz) in vsizes.iter().enumerate() {
-        let end = start + sz;
+        // Saturating: a journal claiming enormous volume sizes must not abort
+        // the process on overflow; the per-volume length check below still
+        // rejects a volume that is shorter than what it claims to need.
+        let end = start.saturating_add(sz);
         if end <= cutoff {
             needs[i] = sz;
         } else if start < cutoff {
@@ -1221,6 +1396,7 @@ fn run_resume(
     let vpaths_owned = vpaths.to_vec();
     let vsizes_owned = vsizes.to_vec();
     let pw = opts.password.as_deref();
+    verify_resume_identity(&opts.archive, &j, &vols, &vsizes_owned)?;
     validate_resume_volumes(&j, &vols, &vsizes_owned)?;
 
     match j {
@@ -1316,6 +1492,7 @@ fn run_resume(
                 opts.verbose,
                 Some(j),
                 progress_tx.clone(),
+                None,
             )?
             .ok_or_else(|| anyhow::anyhow!("7z reverse resume failed"))?;
             Ok(sum)

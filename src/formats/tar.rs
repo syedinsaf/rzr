@@ -9,8 +9,9 @@ use crate::io::journal::{self, Journal, TarEntryMeta};
 use crate::io::progress::LiveReporter;
 use crate::io::reader::{ReverseVolSet, VolumeReader};
 use crate::io::writer::{
-    OutSink, PIPE_THRESHOLD, PipeWriter, SCRATCH_SIZE, Summary, create_output_file, safe_join,
-    sync_dir,
+    OutSink, PIPE_THRESHOLD, SCRATCH_SIZE, Summary, create_output_file,
+    ensure_no_symlink_ancestors as ensure_no_symlink_ancestors_writer, finish_lazy_pipe, lazy_pipe,
+    safe_join, sync_dir,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
@@ -248,7 +249,7 @@ pub fn extract(
 ) -> Result<Summary> {
     let mut sum = Summary::default();
     let mut scratch = vec![0u8; SCRATCH_SIZE];
-    let mut pipe = PipeWriter::new();
+    let mut pipe: Option<crate::io::writer::PipeWriter> = None;
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
 
     let src = open_tar_decoder(rdr, comp)?;
@@ -323,8 +324,8 @@ pub fn extract(
         let decl_size = ent.size();
         let file = create_output_file(&dest)?;
         let mut sink = if decl_size >= PIPE_THRESHOLD {
-            pipe.begin_file_sized(file, decl_size)?;
-            OutSink::Pipelined(&mut pipe)
+            lazy_pipe(&mut pipe).begin_file_sized(file, decl_size)?;
+            OutSink::Pipelined(lazy_pipe(&mut pipe))
         } else {
             OutSink::Direct(BufWriter::with_capacity(
                 (decl_size as usize).clamp(4096, 256 * 1024),
@@ -351,7 +352,7 @@ pub fn extract(
     // Drain any trailing zero blocks and verify compressed stream checksum trailers.
     let mut inner = ar.into_inner();
     io::copy(&mut inner, &mut io::sink())?;
-    pipe.finish_all()?;
+    finish_lazy_pipe(&mut pipe)?;
     apply_dir_modes(&deferred_dir_modes);
     sync_dir(out);
 
@@ -499,12 +500,21 @@ pub fn extract_reverse(
     let workers = rayon::current_num_threads().max(1);
     let vols_pb: Vec<PathBuf> = vol_paths.iter().map(PathBuf::from).collect();
     let total_entries = entries.len();
+    if completed > total_entries {
+        anyhow::bail!("journal completed {completed} exceeds entry count {total_entries}");
+    }
     let mut done = completed;
-    let total_size: u64 = vol_sizes.iter().sum();
+    let total_size: u64 = vol_sizes
+        .iter()
+        .try_fold(0u64, |a, &b| a.checked_add(b))
+        .ok_or_else(|| anyhow!("volume sizes overflow u64"))?;
     let initial_done = if completed == 0 {
         0
     } else {
-        total_size.saturating_sub(entries[completed - 1].header_global_off)
+        let prev = entries
+            .get(completed - 1)
+            .ok_or_else(|| anyhow!("journal completed {completed} is out of bounds"))?;
+        total_size.saturating_sub(prev.header_global_off)
     };
     // LiveReporter so the bar moves inside a batch too (see sevenz.rs).
     let reporter = std::sync::Arc::new(LiveReporter::new(progress_tx, total_size, initial_done));
@@ -527,6 +537,7 @@ pub fn extract_reverse(
                 if verbose {
                     eprintln!("\n  {}", e.name);
                 }
+                ensure_no_symlink_ancestors_writer(out, &dest, true)?;
                 if e.is_dir {
                     fs::create_dir_all(&dest)?;
                     return Ok((0, 1, 0, None));
