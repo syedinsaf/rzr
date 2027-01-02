@@ -47,7 +47,7 @@ Whole volumes are deleted as soon as they are exhausted; the final volume is del
 
 > [!NOTE]
 > These numbers were measured with **rzr 0.9.1** (pre-1.0). They are kept for
-> reference only; they have **not** been re-measured on the current 1.1.0
+> reference only; they have **not** been re-measured on the current 1.2.0
 > build and should not be quoted as current performance. Re-measure with
 > `test-data/make_benchmarks.py` (below) before citing them.
 
@@ -107,7 +107,7 @@ RZR includes an experimental GPU-accelerated desktop app (`crates/rzr-gui`) powe
 
 ## Download & Verify
 
-Prebuilt CLI (`rzr-1.1.0-<platform>`) and desktop GUI (`rzr-gui-1.1.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
+Prebuilt CLI (`rzr-1.2.0-<platform>`) and desktop GUI (`rzr-gui-1.2.0-<platform>`) archives are published on [GitHub Releases](https://github.com/syedinsaf/rzr/releases):
 
 - **Windows:** `windows-msvc-x86_64.zip`, `windows-msvc-arm64.zip`, `windows-gnu-x86_64.zip` *(CLI only)*
 - **Linux:** `linux-x86_64.tar.gz`, `linux-static-x86_64.tar.gz` *(CLI only)*, `linux-arm64.tar.gz` *(CLI only)*
